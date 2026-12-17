@@ -72,6 +72,8 @@ After scanning the QR code the chats should be populated. After you have done th
 
 Select a chat on the left and start typing in the input field at the bottom to send messages. Switch between the chat list and the input fiel with `<Tab>`.
 
+Press `Ctrl+E` to open the emoji picker, type to search, then press `Enter` to insert an emoji or `Esc` to cancel. Use `Ctrl+G` to focus the chats panel. These shortcuts can be changed in the configuration.
+
 For issuing commands the same input field is used. By default commands are prefixed with `/`. You can for example use the `/sendimage /path/to/file.jpg` command to send images, see `/help` for more commands.
 
 When paths are given for commands you don't need to surround the path in quotes, even if it contains spaces. Also don't prefix spaces with backslashes (as the copy-paste function of MacOS does for example).

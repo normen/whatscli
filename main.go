@@ -11,6 +11,7 @@ import (
 	"codeberg.org/tslocum/cbind"
 	"github.com/gdamore/tcell/v2"
 	"github.com/normen/whatscli/config"
+	"github.com/normen/whatscli/input"
 	"github.com/normen/whatscli/messages"
 	"github.com/normen/whatscli/qrcode"
 	"github.com/rivo/tview"
@@ -60,7 +61,7 @@ func main() {
 	topBar = tview.NewTextView()
 	topBar.SetDynamicColors(true)
 	topBar.SetScrollable(false)
-	topBar.SetText("[::b] WhatsCLI " + VERSION + "  [-::d]Type " + cmdPrefix + "help or press " + config.Config.Keymap.CommandHelp + " for help")
+	topBar.SetText("[::b] WhatsCLI " + VERSION + "  [-::d]" + config.Config.Keymap.EmojiPicker + " emojis | " + cmdPrefix + "help or " + config.Config.Keymap.CommandHelp + " for help")
 	topBar.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
 
 	infoBar = tview.NewTextView()
@@ -321,6 +322,28 @@ func handleExitMessages(ev *tcell.EventKey) *tcell.EventKey {
 	return nil
 }
 
+func handleEmojiPicker(_ *tcell.EventKey) *tcell.EventKey {
+	if page, _ := messagePages.GetFrontPage(); page != "messages" {
+		return nil
+	}
+	closePicker := func() {
+		messagePages.SwitchToPage("messages")
+		messagePages.RemovePage("emoji")
+		app.SetFocus(textInput)
+	}
+	layout, search := input.NewEmojiPicker(
+		func(p tview.Primitive) { app.SetFocus(p) },
+		func(value string) {
+			input.InsertText(textInput, value)
+			closePicker()
+		},
+		closePicker,
+	)
+	messagePages.AddAndSwitchToPage("emoji", layout, true)
+	app.SetFocus(search)
+	return nil
+}
+
 // load the key map
 func LoadShortcuts() {
 	// global bindings for app
@@ -333,6 +356,9 @@ func LoadShortcuts() {
 	}
 	if err := keyBindings.Set(config.Config.Keymap.FocusChats, handleFocusContacts); err != nil {
 		PrintErrorMsg("focus_contacts:", err)
+	}
+	if err := keyBindings.Set(config.Config.Keymap.EmojiPicker, handleEmojiPicker); err != nil {
+		PrintErrorMsg("emoji_picker:", err)
 	}
 	if err := keyBindings.Set(config.Config.Keymap.SwitchPanels, handleSwitchPanels); err != nil {
 		PrintErrorMsg("switch_panels:", err)
@@ -358,7 +384,20 @@ func LoadShortcuts() {
 	if err := keyBindings.Set(config.Config.Keymap.CommandHelp, handleHelp); err != nil {
 		PrintErrorMsg("command_help:", err)
 	}
-	app.SetInputCapture(keyBindings.Capture)
+	decoder := &input.UnicodeKeyDecoder{}
+	app.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		event, invalid := decoder.Decode(event)
+		if invalid {
+			PrintError(fmt.Errorf("could not read an incomplete Unicode character"))
+		}
+		if event == nil {
+			return nil
+		}
+		if page, _ := messagePages.GetFrontPage(); page == "emoji" {
+			return event
+		}
+		return keyBindings.Capture(event)
+	})
 	// bindings for chat message text view
 	keysMessages := cbind.NewConfiguration()
 	if err := keysMessages.Set(config.Config.Keymap.MessageDownload, handleMessageCommand("download")); err != nil {
@@ -412,6 +451,8 @@ func PrintHelp() {
 	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Scroll history/chats")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
+	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusChats, "[::-] = Focus chats")
+	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.EmojiPicker, "[::-] = Search and insert emoji")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Message panel[-::-]")
@@ -748,6 +789,10 @@ func (u UiHandler) SetStatus(status messages.SessionStatus) {
 
 func (u UiHandler) ShowQRWaiting() {
 	app.QueueUpdateDraw(func() {
+		if messagePages.HasPage("emoji") {
+			messagePages.RemovePage("emoji")
+			app.SetFocus(textInput)
+		}
 		messagePages.AddAndSwitchToPage("qr", qrcode.NewWaitingView(), true)
 	})
 }

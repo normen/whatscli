@@ -35,6 +35,7 @@ type Keymap struct {
 	FocusMessages   string
 	FocusInput      string
 	FocusChats      string
+	EmojiPicker     string
 	Copyuser        string
 	Pasteuser       string
 	CommandBacklog  string
@@ -86,7 +87,8 @@ var Config = IniFile{
 		SwitchPanels:    "Tab",
 		FocusMessages:   "Ctrl+w",
 		FocusInput:      "Ctrl+Space",
-		FocusChats:      "Ctrl+e",
+		FocusChats:      "Ctrl+g",
+		EmojiPicker:     "Ctrl+e",
 		CommandBacklog:  "Ctrl+b",
 		CommandRead:     "Ctrl+n",
 		Copyuser:        "Ctrl+c",
