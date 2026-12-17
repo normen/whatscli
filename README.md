@@ -64,6 +64,8 @@ Most information, all commands and key bindings are availabe through the in-app 
 
 When starting up, whatscli will immediately try to connect to the WhatsApp server to log in. Keep your phone ready to scan the appearing QR code in WhatsApp on your Phone. If you don't manage to scan the code quick enough just restart the application. If you can not see the whole QR code, reduce the font size of your terminal or increase the window size.
 
+The QR code appears in the outlined messages pane and resizes automatically. If it does not fit, enlarge the window or reduce the terminal font size.
+
 After scanning the QR code the chats should be populated. After you have done this once, whatscli will be able to log into WhatsApp automatically on start. To log out of WhapsApp completely type `/logout`.
 
 ### Messaging / Commands

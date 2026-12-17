@@ -1,4 +1,4 @@
-//this package manages the messages
+// this package manages the messages
 package messages
 
 import (
@@ -17,6 +17,9 @@ type UiMessageHandler interface {
 	PrintFile(string)
 	SetStatus(SessionStatus)
 	OpenFile(string)
+	ShowQRWaiting()
+	ShowQRCode(string) error
+	HideQRCode()
 	GetWriter() io.Writer
 }
 

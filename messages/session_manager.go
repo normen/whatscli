@@ -16,8 +16,6 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/gen2brain/beeep"
 	"github.com/normen/whatscli/config"
-	"github.com/normen/whatscli/qrcode"
-	"github.com/rivo/tview"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -196,7 +194,8 @@ func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 }
 
 func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
-	sm.uiHandler.PrintText("Please scan the QR code with your phone")
+	sm.uiHandler.ShowQRWaiting()
+	defer sm.uiHandler.HideQRCode()
 	qrChan, err := client.GetQRChannel(context.Background())
 	if err != nil {
 		return fmt.Errorf("failed to initialize QR channel: %v", err)
@@ -204,18 +203,27 @@ func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
 	if err = client.Connect(); err != nil {
 		return fmt.Errorf("error connecting to WhatsApp: %v", err)
 	}
-
 	for evt := range qrChan {
 		switch evt.Event {
 		case "code":
-			terminal := qrcode.New()
-			terminal.SetOutput(tview.ANSIWriter(sm.uiHandler.GetWriter()))
-			terminal.Get(evt.Code).Print()
+			if err := sm.uiHandler.ShowQRCode(evt.Code); err != nil {
+				client.Disconnect()
+				return fmt.Errorf("failed to display QR code: %w", err)
+			}
 		case "success":
 			sm.uiHandler.PrintText("Successfully logged in!")
 			sm.StatusChannel <- StatusMsg{true, nil}
 			go sm.loadRecentChats()
 			return nil
+		case "timeout":
+			return errors.New("QR code expired; use /connect to try again")
+		case "err-client-outdated":
+			return errors.New("WhatsApp rejected this client as outdated; update WhatsCLI")
+		case "error":
+			if evt.Error != nil {
+				return fmt.Errorf("WhatsApp pairing failed: %w", evt.Error)
+			}
+			return errors.New("WhatsApp pairing failed")
 		default:
 			sm.uiHandler.PrintText("QR event: " + evt.Event)
 		}

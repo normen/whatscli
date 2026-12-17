@@ -12,6 +12,7 @@ import (
 	"github.com/gdamore/tcell/v2"
 	"github.com/normen/whatscli/config"
 	"github.com/normen/whatscli/messages"
+	"github.com/normen/whatscli/qrcode"
 	"github.com/rivo/tview"
 	"github.com/skratchdot/open-golang/open"
 	"github.com/zyedidia/clipboard"
@@ -31,6 +32,7 @@ var infoBar *tview.TextView
 
 var chatRoot *tview.TreeNode
 var app *tview.Application
+var messagePages *tview.Pages
 
 var sessionManager *messages.SessionManager
 
@@ -116,7 +118,8 @@ func main() {
 	gridLayout.AddItem(topBar, 0, 0, 1, 4, 0, 0, false)
 	gridLayout.AddItem(infoBar, 2, 0, 1, 1, 0, 0, false)
 	gridLayout.AddItem(MakeTree(), 1, 0, 1, 1, 0, 0, false)
-	gridLayout.AddItem(textView, 1, 1, 1, 3, 0, 0, false)
+	messagePages = tview.NewPages().AddPage("messages", textView, true, true)
+	gridLayout.AddItem(messagePages, 1, 1, 1, 3, 0, 0, false)
 	gridLayout.AddItem(textInput, 2, 1, 1, 3, 0, 0, false)
 
 	app.SetRoot(gridLayout, true)
@@ -631,7 +634,7 @@ func getMessagesString(msgs []messages.Message) string {
 }
 
 // create a formatted string with regions based on message ID from a text message
-//TODO: optimize, use Sprintf etc
+// TODO: optimize, use Sprintf etc
 func getTextMessageString(msg *messages.Message) string {
 	colorMe := config.Config.Colors.ChatMe
 	colorContact := config.Config.Colors.ChatContact
@@ -740,6 +743,32 @@ func (u UiHandler) OpenFile(path string) {
 func (u UiHandler) SetStatus(status messages.SessionStatus) {
 	go app.QueueUpdateDraw(func() {
 		UpdateStatusBar(status)
+	})
+}
+
+func (u UiHandler) ShowQRWaiting() {
+	app.QueueUpdateDraw(func() {
+		messagePages.AddAndSwitchToPage("qr", qrcode.NewWaitingView(), true)
+	})
+}
+
+func (u UiHandler) ShowQRCode(code string) error {
+	view, err := qrcode.NewView(code)
+	if err != nil {
+		return err
+	}
+	app.QueueUpdateDraw(func() {
+		messagePages.AddAndSwitchToPage("qr", view, true)
+	})
+	return nil
+}
+
+func (u UiHandler) HideQRCode() {
+	app.QueueUpdateDraw(func() {
+		if messagePages.HasPage("qr") {
+			messagePages.SwitchToPage("messages")
+			messagePages.RemovePage("qr")
+		}
 	})
 }
 
