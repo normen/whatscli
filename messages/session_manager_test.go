@@ -1,6 +1,26 @@
 package messages
 
-import "testing"
+import (
+	"context"
+	"path/filepath"
+	"testing"
+)
+
+func TestOpenSessionStoreUsesPureGoSQLite(t *testing.T) {
+	container, err := openSessionStore(context.Background(), filepath.Join(t.TempDir(), "session.db"))
+	if err != nil {
+		t.Fatalf("failed to open session store: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := container.Close(); err != nil {
+			t.Errorf("failed to close session store: %v", err)
+		}
+	})
+
+	if _, err := container.GetFirstDevice(context.Background()); err != nil {
+		t.Fatalf("failed to initialize session store: %v", err)
+	}
+}
 
 func TestDownloadFileNameSanitizesPathTraversal(t *testing.T) {
 	msg := Message{

@@ -15,7 +15,6 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/gen2brain/beeep"
-	_ "github.com/mattn/go-sqlite3" // SQLite driver
 	"github.com/normen/whatscli/config"
 	"github.com/normen/whatscli/qrcode"
 	"github.com/rivo/tview"
@@ -26,6 +25,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite" // Pure-Go SQLite driver
 )
 
 var urlPattern = regexp.MustCompile(`https?://[^\s]+`)
@@ -132,7 +132,7 @@ func (sm *SessionManager) setCurrentReceiver(id string) {
 func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 	if sm.client == nil {
 		dbPath := config.GetSessionFilePath() + ".db"
-		container, err := sqlstore.New(context.Background(), "sqlite3", "file:"+dbPath+"?_foreign_keys=on", waLog.Noop)
+		container, err := openSessionStore(context.Background(), dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to database: %v", err)
 		}
@@ -146,6 +146,10 @@ func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 		sm.container = container
 	}
 	return sm.client, nil
+}
+
+func openSessionStore(ctx context.Context, dbPath string) (*sqlstore.Container, error) {
+	return sqlstore.New(ctx, "sqlite", dbPath+"?_pragma=foreign_keys(1)", waLog.Noop)
 }
 
 func (sm *SessionManager) login() error {
