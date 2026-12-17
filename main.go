@@ -14,6 +14,7 @@ import (
 	"github.com/normen/whatscli/input"
 	"github.com/normen/whatscli/messages"
 	"github.com/normen/whatscli/qrcode"
+	"github.com/normen/whatscli/ui"
 	"github.com/rivo/tview"
 	"github.com/skratchdot/open-golang/open"
 	"github.com/zyedidia/clipboard"
@@ -124,6 +125,9 @@ func main() {
 	gridLayout.AddItem(textInput, 2, 1, 1, 3, 0, 0, false)
 
 	app.SetRoot(gridLayout, true)
+	app.SetAfterDrawFunc(func(screen tcell.Screen) {
+		ui.HighlightFocusedPane(screen, treeView, messagePages, textInput)
+	})
 	app.EnableMouse(true)
 	app.SetFocus(textInput)
 	if err := sessionManager.StartManager(); err != nil {
