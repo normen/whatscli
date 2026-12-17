@@ -12,8 +12,10 @@ require (
 	github.com/rivo/tview v0.0.0-20210608105643-d4fb0348227b
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/skratchdot/open-golang v0.0.0-20200116055534-eef842397966
+	github.com/zalando/go-keyring v0.2.9
 	github.com/zyedidia/clipboard v1.0.3
 	go.mau.fi/whatsmeow v0.0.0-20261216125811-64f1e9c15737
+	golang.org/x/crypto v0.62.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/ini.v1 v1.62.0
 	modernc.org/sqlite v1.64.0
@@ -23,11 +25,12 @@ require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/beeper/argo-go v1.1.2 // indirect
 	github.com/coder/websocket v1.8.16 // indirect
+	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/elliotchance/orderedmap/v3 v3.1.0 // indirect
 	github.com/gdamore/encoding v1.0.1 // indirect
 	github.com/go-toast/toast v0.0.0-20190211030409-01e6764cf0a4 // indirect
-	github.com/godbus/dbus/v5 v5.0.4 // indirect
+	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gopherjs/gopherjs v0.0.0-20210621113107-84c6004145de // indirect
 	github.com/gopherjs/gopherwasm v1.1.0 // indirect
@@ -44,7 +47,6 @@ require (
 	github.com/vektah/gqlparser/v2 v2.5.27 // indirect
 	go.mau.fi/libsignal v0.2.3 // indirect
 	go.mau.fi/util v0.12.0 // indirect
-	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/exp v0.0.0-20261214193729-c46b427933ef // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect

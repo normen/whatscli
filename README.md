@@ -68,9 +68,23 @@ The QR code appears in the outlined messages pane and resizes automatically. If 
 
 After scanning the QR code the chats should be populated. After you have done this once, whatscli will be able to log into WhatsApp automatically on start. To log out of WhapsApp completely type `/logout`.
 
+### Chat history and cache
+
+Chats are sorted by their most recent sent or received message. The app restores cached history on startup and requests missing history in the background for the 10 most recent chats. It aims for the configured `backlog_msg_quantity` messages per chat (default 10); it does not mark those chats as read. WhatsApp controls the history available to linked devices, and older messages can only be requested once an initial message is available as an anchor.
+
+On first startup, choose memory-only history, an unencrypted cache, or an encrypted cache protected by an OS credential-store key. Memory-only history is lost when the app exits. Encrypted caches can also use a passphrase, which is required on every startup. If the credential store is unavailable, encryption fails rather than falling back to unencrypted storage.
+
+Use `/cacheoff` to switch to memory-only mode and delete the existing message cache and its backups, or `/cacheon` to store the current history again. The choice persists across restarts. Memory-only mode does not delete the separate WhatsApp session database or downloaded attachments.
+
+If a cache cannot be unlocked, you can retry or create a fresh cache and choose whether to keep or delete previous caches. Kept backups and their keys remain on the device until deleted. `/logout` and `/reset` delete the active message cache and its backups; deletion errors are reported.
+
+Cached history is bound to the WhatsApp account ID in the session database. A cache for another account, or an older cache with history but no account identity, is not restored; choose to create a fresh cache and keep the old cache as a backup if you want to preserve it. If the session database is missing while cached chats remain, restore it or use `/reset` before linking another account.
+
+Encryption applies to the message cache only. The separate WhatsApp session database, downloaded attachments, and other local files are not encrypted by this option. Deleting a cache does not guarantee secure erasure from the disk.
+
 ### Messaging / Commands
 
-Select a chat on the left and start typing in the input field at the bottom to send messages. Switch between the chat list and the input fiel with `<Tab>`.
+Select a chat on the left and start typing in the input field at the bottom to send messages. Use `Tab` to cycle through the input, chat list and messages pane.
 
 Press `Ctrl+E` to open the emoji picker, type to search, then press `Enter` to insert an emoji or `Esc` to cancel. Use `Ctrl+G` to focus the chats panel. These shortcuts can be changed in the configuration.
 

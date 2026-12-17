@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"codeberg.org/tslocum/cbind"
@@ -41,6 +42,7 @@ var sessionManager *messages.SessionManager
 var keyBindings *cbind.Configuration
 
 var uiHandler messages.UiMessageHandler
+var historyGeneration atomic.Uint64
 
 func main() {
 	config.InitConfig()
@@ -194,13 +196,14 @@ func handleFocusContacts(ev *tcell.EventKey) *tcell.EventKey {
 }
 
 func handleSwitchPanels(ev *tcell.EventKey) *tcell.EventKey {
-	ResetMsgSelection()
-	if !textInput.HasFocus() {
-		app.SetFocus(textInput)
-	} else {
-		app.SetFocus(treeView)
+	switch {
+	case textInput.HasFocus():
+		return handleFocusContacts(ev)
+	case treeView.HasFocus():
+		return handleFocusMessage(ev)
+	default:
+		return handleFocusInput(ev)
 	}
-	return nil
 }
 
 func handleCommand(command string) func(ev *tcell.EventKey) *tcell.EventKey {
@@ -397,7 +400,7 @@ func LoadShortcuts() {
 		if event == nil {
 			return nil
 		}
-		if page, _ := messagePages.GetFrontPage(); page == "emoji" {
+		if page, _ := messagePages.GetFrontPage(); page == "emoji" || page == "cache" {
 			return event
 		}
 		return keyBindings.Capture(event)
@@ -453,7 +456,7 @@ func PrintHelp() {
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Global")
 	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Scroll history/chats")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats")
+	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats/messages")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusChats, "[::-] = Focus chats")
 	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.EmojiPicker, "[::-] = Search and insert emoji")
@@ -484,6 +487,8 @@ func PrintCommands() {
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"disconnect[::-]  = Close the connection")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"logout[::-]  = Remove login data from computer")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"reset[::-]  = Remove stored session and reconnect cleanly")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"cacheoff[::-] = Keep history in memory only; delete stored caches")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"cacheon[::-] = Store message history on disk")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"quit [::-]or[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Chat[-::-]")
@@ -704,17 +709,133 @@ func getTextMessageString(msg *messages.Message) string {
 
 type UiHandler struct{}
 
+func (u UiHandler) ClearHistory() {
+	historyGeneration.Add(1)
+	app.QueueUpdateDraw(func() {
+		currentReceiver = messages.Chat{}
+		curRegions = nil
+		chatRoot.ClearChildren()
+		textView.Clear()
+		PrintHelp()
+	})
+}
+
+func cacheModal(text string, buttons ...string) int {
+	result := make(chan int, 1)
+	modal := tview.NewModal().SetText(text).AddButtons(buttons)
+	modal.SetDoneFunc(func(index int, _ string) {
+		messagePages.SwitchToPage("messages")
+		messagePages.RemovePage("cache")
+		app.SetFocus(textInput)
+		result <- index
+	})
+	app.QueueUpdateDraw(func() {
+		messagePages.AddAndSwitchToPage("cache", modal, true)
+		app.SetFocus(modal)
+	})
+	return <-result
+}
+
+func (u UiHandler) ChooseCacheMode(allowMemoryOnly bool) messages.CacheMode {
+	buttons := []string{"Encrypted", "Unencrypted"}
+	if allowMemoryOnly {
+		buttons = append(buttons, "Memory only")
+	}
+	buttons = append(buttons, "Cancel")
+	switch cacheModal("Choose how to store message history on this computer.", buttons...) {
+	case 0:
+		switch cacheModal("Encrypted cache uses your OS credential store. Add a passphrase?", "OS key only", "Add passphrase", "Cancel") {
+		case 0:
+			return messages.CacheEncrypted
+		case 1:
+			return messages.CacheEncryptedPassphrase
+		}
+	case 1:
+		return messages.CacheUnencrypted
+	case 2:
+		if allowMemoryOnly && u.ConfirmMemoryOnly() {
+			return messages.CacheMemoryOnly
+		}
+	}
+	return messages.CacheCancel
+}
+
+func (u UiHandler) ConfirmMemoryOnly() bool {
+	return cacheModal("Keep messages only while the app is running? This deletes the existing message cache and all cache backups.", "Delete caches", "Cancel") == 0
+}
+
+func (u UiHandler) PromptCachePassphrase(confirm bool) (string, bool) {
+	type answer struct {
+		password string
+		ok       bool
+	}
+	result := make(chan answer, 1)
+	var password, repeated string
+	status := tview.NewTextView()
+	form := tview.NewForm()
+	form.AddPasswordField("Cache passphrase", "", 30, '*', func(value string) { password = value })
+	if confirm {
+		form.AddPasswordField("Confirm passphrase", "", 30, '*', func(value string) { repeated = value })
+	}
+	finish := func(a answer) {
+		messagePages.SwitchToPage("messages")
+		messagePages.RemovePage("cache")
+		app.SetFocus(textInput)
+		result <- a
+	}
+	form.AddButton("Continue", func() {
+		if password == "" || (confirm && password != repeated) {
+			status.SetText("Enter a non-empty passphrase; confirmation must match.")
+			return
+		}
+		finish(answer{password: password, ok: true})
+	})
+	form.AddButton("Cancel", func() { finish(answer{}) })
+	form.SetCancelFunc(func() { finish(answer{}) })
+	layout := tview.NewFlex().SetDirection(tview.FlexRow).
+		AddItem(status, 1, 0, false).
+		AddItem(form, 0, 1, true)
+	app.QueueUpdateDraw(func() {
+		messagePages.AddAndSwitchToPage("cache", layout, true)
+		app.SetFocus(form)
+	})
+	a := <-result
+	return a.password, a.ok
+}
+
+func (u UiHandler) RecoverCache(err error) messages.CacheRecovery {
+	text := "Cannot open message cache: " + err.Error() + "\nRetry, or create a new cache. Choose whether to keep or delete all old caches."
+	switch cacheModal(text, "Retry", "New, keep old", "New, delete old", "Cancel") {
+	case 0:
+		return messages.CacheRecoveryRetry
+	case 1:
+		return messages.CacheRecoveryKeep
+	case 2:
+		return messages.CacheRecoveryDelete
+	default:
+		return messages.CacheRecoveryCancel
+	}
+}
+
 func (u UiHandler) NewMessage(msg messages.Message) {
+	generation := historyGeneration.Load()
 	//TODO: its stupid to "go" this as its supposed to run
 	//on the ui thread anyway. But QueueUpdate blocks...?
 	go app.QueueUpdateDraw(func() {
+		if generation != historyGeneration.Load() {
+			return
+		}
 		curRegions = append(curRegions, msg)
 		PrintText(getTextMessageString(&msg))
 	})
 }
 
 func (u UiHandler) NewScreen(msgs []messages.Message) {
+	generation := historyGeneration.Load()
 	go app.QueueUpdateDraw(func() {
+		if generation != historyGeneration.Load() {
+			return
+		}
 		textView.Clear()
 		screen := getMessagesString(msgs)
 		textView.SetText(screen)
@@ -731,7 +852,11 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 
 // loads the chat data from storage to the TreeView
 func (u UiHandler) SetChats(ids []messages.Chat) {
+	generation := historyGeneration.Load()
 	go app.QueueUpdateDraw(func() {
+		if generation != historyGeneration.Load() {
+			return
+		}
 		chatRoot.ClearChildren()
 		oldId := currentReceiver.Id
 		for _, element := range ids {

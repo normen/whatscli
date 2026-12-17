@@ -12,6 +12,7 @@ type UiMessageHandler interface {
 	NewMessage(Message)
 	NewScreen([]Message)
 	SetChats([]Chat)
+	ClearHistory()
 	PrintError(error)
 	PrintText(string)
 	PrintFile(string)
@@ -20,8 +21,31 @@ type UiMessageHandler interface {
 	ShowQRWaiting()
 	ShowQRCode(string) error
 	HideQRCode()
+	ChooseCacheMode(allowMemoryOnly bool) CacheMode
+	ConfirmMemoryOnly() bool
+	PromptCachePassphrase(confirm bool) (string, bool)
+	RecoverCache(error) CacheRecovery
 	GetWriter() io.Writer
 }
+
+type CacheMode int
+
+const (
+	CacheCancel CacheMode = iota
+	CacheUnencrypted
+	CacheEncrypted
+	CacheEncryptedPassphrase
+	CacheMemoryOnly
+)
+
+type CacheRecovery int
+
+const (
+	CacheRecoveryCancel CacheRecovery = iota
+	CacheRecoveryRetry
+	CacheRecoveryKeep
+	CacheRecoveryDelete
+)
 
 // data struct for current session status
 type SessionStatus struct {
