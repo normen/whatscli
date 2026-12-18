@@ -16,8 +16,8 @@ import (
 
 	"github.com/gdamore/tcell/v2"
 	"github.com/gen2brain/beeep"
-	"github.com/normen/whatscli/cache"
 	"github.com/normen/whatscli/config"
+	"github.com/normen/whatscli/storage"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -25,35 +25,32 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
-	_ "modernc.org/sqlite" // Pure-Go SQLite driver
 )
 
 var urlPattern = regexp.MustCompile(`https?://[^\s]+`)
 
 // SessionManager deals with the connection and receives commands from the UI.
 type SessionManager struct {
-	db              *MessageDatabase
-	currentReceiver string
-	uiHandler       UiMessageHandler
-	client          *whatsmeow.Client
-	container       *sqlstore.Container
-	BatteryChannel  chan BatteryMsg
-	StatusChannel   chan StatusMsg
-	CommandChannel  chan Command
-	ChatChannel     chan Chat
-	ContactChannel  chan Contact
-	TextChannel     chan *waProto.Message
-	statusInfo      SessionStatus
-	lastSent        time.Time
-	started         bool
-	cacheMu         sync.Mutex
-	cache           *cache.File
-	cacheAccountID  string
-	memoryOnly      bool
-	eventMu         sync.Mutex
-	eventGeneration uint64
-	preloadMu       sync.Mutex
-	preloadChannel  chan preloadRequest
+	db                 *MessageDatabase
+	currentReceiver    string
+	uiHandler          UiMessageHandler
+	client             *whatsmeow.Client
+	container          *sqlstore.Container
+	BatteryChannel     chan BatteryMsg
+	StatusChannel      chan StatusMsg
+	CommandChannel     chan Command
+	ChatChannel        chan Chat
+	ContactChannel     chan Contact
+	TextChannel        chan *waProto.Message
+	statusInfo         SessionStatus
+	lastSent           time.Time
+	started            bool
+	cacheManager       *storage.Manager
+	eventMu            sync.Mutex
+	eventGeneration    uint64
+	chatLoadGeneration uint64
+	preloadMu          sync.Mutex
+	preloadChannel     chan preloadRequest
 }
 
 // Init initializes the SessionManager.
@@ -61,6 +58,7 @@ func (sm *SessionManager) Init(handler UiMessageHandler) {
 	sm.db = &MessageDatabase{}
 	sm.db.Init()
 	sm.uiHandler = handler
+	sm.cacheManager = storage.NewManager(sm.db, handler, config.GetSessionFilePath()+".messages", hydrateCachedMessage)
 	sm.BatteryChannel = make(chan BatteryMsg, 10)
 	sm.StatusChannel = make(chan StatusMsg, 10)
 	sm.CommandChannel = make(chan Command, 10)
@@ -68,6 +66,18 @@ func (sm *SessionManager) Init(handler UiMessageHandler) {
 	sm.ContactChannel = make(chan Contact, 10)
 	sm.TextChannel = make(chan *waProto.Message, 10)
 	sm.preloadChannel = make(chan preloadRequest, 1)
+}
+
+func (sm *SessionManager) saveCache() {
+	sm.cacheManager.Save()
+}
+
+func (sm *SessionManager) clearCache() error {
+	defer func() {
+		sm.currentReceiver = ""
+		sm.uiHandler.ClearHistory()
+	}()
+	return sm.cacheManager.Clear()
 }
 
 // StartManager starts the receiver and message handling goroutine.
@@ -101,7 +111,7 @@ func (sm *SessionManager) runManager() error {
 				sm.statusInfo.Connected = statusMsg.connected
 			}
 			if sm.client != nil {
-				sm.statusInfo.Connected = sm.client.IsConnected()
+				sm.statusInfo.Connected = sm.client.IsConnected() && sm.client.IsLoggedIn()
 			} else {
 				sm.statusInfo.Connected = false
 			}
@@ -131,7 +141,7 @@ func (sm *SessionManager) setCurrentReceiver(id string) {
 func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 	if sm.client == nil {
 		dbPath := config.GetSessionFilePath() + ".db"
-		container, err := openSessionStore(context.Background(), dbPath)
+		container, err := storage.OpenSessionStore(context.Background(), dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to database: %v", err)
 		}
@@ -151,10 +161,6 @@ func (sm *SessionManager) getConnection() (*whatsmeow.Client, error) {
 	return sm.client, nil
 }
 
-func openSessionStore(ctx context.Context, dbPath string) (*sqlstore.Container, error) {
-	return sqlstore.New(ctx, "sqlite", dbPath+"?_pragma=foreign_keys(1)", waLog.Noop)
-}
-
 func (sm *SessionManager) login() error {
 	sm.invalidateEvents()
 	if sm.client != nil {
@@ -172,7 +178,7 @@ func (sm *SessionManager) login() error {
 	if client.Store != nil && client.Store.ID != nil {
 		accountID = client.Store.ID.String()
 	}
-	if err := sm.openCache(accountID); err != nil {
+	if err := sm.cacheManager.Open(accountID); err != nil {
 		sm.clearClient()
 		return errors.Join(err, sm.closeConnectionStore())
 	}
@@ -222,9 +228,7 @@ func (sm *SessionManager) loginWithConnection(client *whatsmeow.Client) error {
 		return fmt.Errorf("connection failed: %v", err)
 	}
 
-	sm.uiHandler.PrintText("Session restored successfully")
-	sm.StatusChannel <- StatusMsg{true, nil}
-	go sm.loadRecentChats(client)
+	sm.uiHandler.PrintText("Session found; waiting for WhatsApp authentication")
 	return nil
 }
 
@@ -247,14 +251,10 @@ func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
 			}
 		case "success":
 			if client.Store != nil && client.Store.ID != nil {
-				sm.cacheMu.Lock()
-				sm.cacheAccountID = client.Store.ID.String()
-				sm.cacheMu.Unlock()
+				sm.cacheManager.SetAccountID(client.Store.ID.String())
 				sm.saveCache()
 			}
-			sm.uiHandler.PrintText("Successfully logged in!")
-			sm.StatusChannel <- StatusMsg{true, nil}
-			go sm.loadRecentChats(client)
+			sm.uiHandler.PrintText("Device linked; waiting for WhatsApp authentication")
 			return nil
 		case "timeout":
 			return errors.New("QR code expired; use /connect to try again")
@@ -272,33 +272,53 @@ func (sm *SessionManager) loginWithQRCode(client *whatsmeow.Client) error {
 	return errors.New("QR code channel closed without success")
 }
 
-func (sm *SessionManager) loadRecentChats(client *whatsmeow.Client) {
+type recentChatSource interface {
+	ready() bool
+	contacts(context.Context) (map[types.JID]types.ContactInfo, error)
+	groups(context.Context) ([]*types.GroupInfo, error)
+}
+
+type recentChatClient struct{ client *whatsmeow.Client }
+
+func (c recentChatClient) ready() bool {
+	return c.client != nil && c.client.IsConnected() && c.client.IsLoggedIn()
+}
+
+func (c recentChatClient) contacts(ctx context.Context) (map[types.JID]types.ContactInfo, error) {
+	if c.client.Store == nil || c.client.Store.Contacts == nil {
+		return nil, errors.New("contact store unavailable")
+	}
+	return c.client.Store.Contacts.GetAllContacts(ctx)
+}
+
+func (c recentChatClient) groups(ctx context.Context) ([]*types.GroupInfo, error) {
+	return c.client.GetJoinedGroups(ctx)
+}
+
+func (sm *SessionManager) loadRecentChats(source recentChatSource, client *whatsmeow.Client, generation, loadGeneration uint64) {
 	sm.eventMu.Lock()
-	if client == nil || client != sm.client || !client.IsConnected() {
+	if generation != sm.eventGeneration || loadGeneration != sm.chatLoadGeneration || !source.ready() {
 		sm.eventMu.Unlock()
 		return
 	}
-	generation := sm.eventGeneration
 	sm.eventMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	var contacts map[types.JID]types.ContactInfo
-	var contactsErr error
-	if client.Store != nil && client.Store.Contacts != nil {
-		contacts, contactsErr = client.Store.Contacts.GetAllContacts(ctx)
-	}
-	groups, groupsErr := client.GetJoinedGroups(ctx)
+	contacts, contactsErr := source.contacts(ctx)
+	groups, groupsErr := source.groups(ctx)
 
 	sm.eventMu.Lock()
 	defer sm.eventMu.Unlock()
-	if generation != sm.eventGeneration {
+	if generation != sm.eventGeneration || loadGeneration != sm.chatLoadGeneration {
 		return
 	}
 	if contactsErr != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("failed to load contacts: %w", contactsErr))
 	}
-	if groupsErr != nil {
+	if errors.Is(groupsErr, whatsmeow.ErrIQDisconnected) || errors.Is(groupsErr, whatsmeow.ErrNotConnected) {
+		sm.uiHandler.PrintText("Connection interrupted while loading groups; they will reload after reconnecting.")
+	} else if groupsErr != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("failed to load groups: %w", groupsErr))
 	}
 	addedChats := 0
@@ -348,6 +368,9 @@ func (sm *SessionManager) getChatName(jid types.JID) string {
 }
 
 func (sm *SessionManager) disconnect() error {
+	sm.eventMu.Lock()
+	sm.chatLoadGeneration++
+	sm.eventMu.Unlock()
 	if sm.client != nil && sm.client.IsConnected() {
 		sm.client.Disconnect()
 		sm.StatusChannel <- StatusMsg{false, nil}
@@ -391,7 +414,7 @@ func (sm *SessionManager) logout() error {
 func (sm *SessionManager) execCommand(command Command) {
 	switch command.Name {
 	default:
-		sm.uiHandler.PrintText("[" + config.Config.Colors.Negative + "]Unknown command: [-]" + command.Name)
+		sm.uiHandler.PrintText("[" + config.Current().Colors.Negative + "]Unknown command: [-]" + command.Name)
 	case "backlog":
 		sm.loadBacklog()
 	case "login", "connect":
@@ -400,14 +423,34 @@ func (sm *SessionManager) execCommand(command Command) {
 			sm.uiHandler.PrintError(fmt.Errorf("WhatsApp connection failed: %v", err))
 			sm.uiHandler.PrintText("Try using /reset to completely reset the connection")
 		} else {
-			sm.uiHandler.PrintText("Successfully connected to WhatsApp")
+			sm.uiHandler.PrintText("Connection started; waiting for WhatsApp authentication")
 		}
 	case "reset":
-		sm.resetSession()
+		switch {
+		case len(command.Params) == 0:
+			if err := sm.resetSession(); err != nil {
+				sm.uiHandler.PrintError(err)
+			} else {
+				sm.uiHandler.PrintText("Session reset. Use /connect to reconnect with a new QR code.")
+			}
+		case len(command.Params) == 1 && command.Params[0] == "-a":
+			if !sm.uiHandler.ConfirmResetAll() {
+				sm.uiHandler.PrintText("Reset cancelled.")
+				break
+			}
+			err := errors.Join(sm.resetSession(), sm.cacheManager.ResetPreference(), sm.uiHandler.ResetConfig())
+			if err != nil {
+				sm.uiHandler.PrintError(fmt.Errorf("reset incomplete: %w", err))
+			} else {
+				sm.uiHandler.PrintText("Session, cache and configuration reset. Use /connect to link again.")
+			}
+		default:
+			sm.printCommandUsage("reset", "[-a]")
+		}
 	case "cacheoff":
 		if sm.uiHandler.ConfirmMemoryOnly() {
 			sm.eventMu.Lock()
-			err := sm.enableMemoryOnly(sm.cachePath())
+			err := sm.cacheManager.EnableMemoryOnly()
 			sm.eventMu.Unlock()
 			if err != nil {
 				sm.uiHandler.PrintError(err)
@@ -420,12 +463,12 @@ func (sm *SessionManager) execCommand(command Command) {
 		if mode == CacheCancel || mode == CacheMemoryOnly {
 			break
 		}
-		password, ok := sm.cachePassword(mode)
+		password, ok := sm.cacheManager.Password(mode)
 		if !ok {
 			break
 		}
 		sm.eventMu.Lock()
-		err := sm.enablePersistentCache(sm.cachePath(), mode, password)
+		err := sm.cacheManager.EnablePersistentCache(mode, password)
 		sm.eventMu.Unlock()
 		if err != nil {
 			sm.uiHandler.PrintError(err)
@@ -438,7 +481,7 @@ func (sm *SessionManager) execCommand(command Command) {
 		sm.uiHandler.PrintError(sm.logout())
 	case "send":
 		if checkParam(command.Params, 2) {
-			sm.sendText(command.Params[0], strings.Join(command.Params[1:], " "))
+			sm.sendText(command.Params[0], strings.Join(command.Params[1:], " "), command.ReplyID, command.ReplyToken)
 		} else {
 			sm.printCommandUsage("send", "[chat-id[] [message text[]")
 		}
@@ -465,13 +508,13 @@ func (sm *SessionManager) execCommand(command Command) {
 	case "url":
 		sm.openMessageURL(command.Params)
 	case "upload":
-		sm.sendMediaCommand(command.Params, MessageKindDocument)
+		sm.sendMediaCommand(command, MessageKindDocument)
 	case "sendimage":
-		sm.sendMediaCommand(command.Params, MessageKindImage)
+		sm.sendMediaCommand(command, MessageKindImage)
 	case "sendvideo":
-		sm.sendMediaCommand(command.Params, MessageKindVideo)
+		sm.sendMediaCommand(command, MessageKindVideo)
 	case "sendaudio":
-		sm.sendMediaCommand(command.Params, MessageKindAudio)
+		sm.sendMediaCommand(command, MessageKindAudio)
 	case "revoke":
 		sm.revokeMessage(command.Params)
 	case "leave":
@@ -519,7 +562,7 @@ func (sm *SessionManager) loadBacklog() {
 		return
 	}
 
-	if err := requestOlderHistory(context.Background(), sm.client, sm.currentReceiver, oldest, config.Config.General.BacklogMsgQuantity); err != nil {
+	if err := requestOlderHistory(context.Background(), sm.client, sm.currentReceiver, oldest, config.Current().General.BacklogMsgQuantity); err != nil {
 		sm.uiHandler.PrintError(fmt.Errorf("failed to request message history: %v", err))
 		sm.uiHandler.NewScreen(existingMessages)
 		return
@@ -543,7 +586,8 @@ func (sm *SessionManager) loadBacklog() {
 	sm.uiHandler.NewScreen(updated)
 }
 
-func (sm *SessionManager) resetSession() {
+func (sm *SessionManager) resetSession() error {
+	var result error
 	sm.invalidateEvents()
 	if sm.client != nil {
 		if sm.client.IsConnected() {
@@ -551,24 +595,24 @@ func (sm *SessionManager) resetSession() {
 		}
 		if sm.client.Store != nil {
 			if err := sm.client.Store.Delete(context.Background()); err != nil {
-				sm.uiHandler.PrintText("Warning: Couldn't remove session: " + err.Error())
+				result = errors.Join(result, fmt.Errorf("could not remove session: %w", err))
 			}
 		}
 	}
 
 	sm.clearClient()
 	if err := sm.closeConnectionStore(); err != nil {
-		sm.uiHandler.PrintError(fmt.Errorf("failed to close session database: %w", err))
+		result = errors.Join(result, fmt.Errorf("failed to close session database: %w", err))
 	}
 	if err := sm.clearCache(); err != nil {
-		sm.uiHandler.PrintError(err)
+		result = errors.Join(result, err)
 	}
 	dbPath := config.GetSessionFilePath() + ".db"
 	if err := os.Remove(dbPath); err != nil && !os.IsNotExist(err) {
-		sm.uiHandler.PrintText("Warning: Couldn't remove database file: " + err.Error())
+		result = errors.Join(result, fmt.Errorf("could not remove database file: %w", err))
 	}
 	sm.StatusChannel <- StatusMsg{false, nil}
-	sm.uiHandler.PrintText("Session reset. Use /connect to reconnect with a new QR code.")
+	return result
 }
 
 func (sm *SessionManager) markCurrentChatRead() {
@@ -688,17 +732,21 @@ func (sm *SessionManager) openMessageURL(params []string) {
 	sm.uiHandler.OpenFile(url)
 }
 
-func (sm *SessionManager) sendMediaCommand(params []string, kind MessageKind) {
-	if sm.currentReceiver == "" {
+func (sm *SessionManager) sendMediaCommand(command Command, kind MessageKind) {
+	chatID := command.ChatID
+	if chatID == "" {
+		chatID = sm.currentReceiver
+	}
+	if chatID == "" {
 		sm.printCommandUsage(commandNameForKind(kind), "-> only works in a chat")
 		return
 	}
-	if !checkParam(params, 1) {
+	if !checkParam(command.Params, 1) {
 		sm.printCommandUsage(commandNameForKind(kind), "/path/to/file")
 		return
 	}
-	path := strings.Join(params, " ")
-	sm.uiHandler.PrintError(sm.sendMedia(sm.currentReceiver, path, kind))
+	path := strings.Join(command.Params, " ")
+	sm.uiHandler.PrintError(sm.sendMedia(chatID, path, kind, command.ReplyID, command.ReplyToken))
 }
 
 func (sm *SessionManager) revokeMessage(params []string) {
@@ -852,7 +900,7 @@ func (sm *SessionManager) currentGroupJID() (types.JID, error) {
 }
 
 func (sm *SessionManager) printCommandUsage(command, usage string) {
-	sm.uiHandler.PrintText("[" + config.Config.Colors.Negative + "]Usage:[-] " + command + " " + usage)
+	sm.uiHandler.PrintText("[" + config.Current().Colors.Negative + "]Usage:[-] " + command + " " + usage)
 }
 
 func checkParam(arr []string, length int) bool {
@@ -863,7 +911,18 @@ func (sm *SessionManager) getMessages(wid string) []Message {
 	return sm.db.GetMessages(wid)
 }
 
-func (sm *SessionManager) sendText(wid, text string) {
+func (sm *SessionManager) replyContext(chatID, replyID string) (*waProto.ContextInfo, error) {
+	if replyID == "" {
+		return nil, nil
+	}
+	target, ok := sm.db.GetMessage(replyID)
+	if !ok {
+		return nil, errors.New("original message is no longer available")
+	}
+	return buildReplyContext(target, chatID)
+}
+
+func (sm *SessionManager) sendText(wid, text, replyID string, replyToken uint64) {
 	if sm.client == nil || !sm.client.IsConnected() {
 		sm.uiHandler.PrintError(errors.New("not connected to WhatsApp"))
 		return
@@ -876,6 +935,14 @@ func (sm *SessionManager) sendText(wid, text string) {
 	}
 
 	raw := &waProto.Message{Conversation: proto.String(text)}
+	reply, err := sm.replyContext(wid, replyID)
+	if err == nil {
+		err = attachReply(raw, reply)
+	}
+	if err != nil {
+		sm.uiHandler.PrintError(fmt.Errorf("cannot send reply: %w", err))
+		return
+	}
 	sm.lastSent = time.Now()
 	resp, err := sm.client.SendMessage(context.Background(), receiver, raw)
 	if err != nil {
@@ -885,6 +952,9 @@ func (sm *SessionManager) sendText(wid, text string) {
 
 	newMsg := sm.outgoingMessageFromSendResponse(resp, wid, raw, MessageKindText, text, "", "")
 	sm.db.AddMessage(newMsg, false)
+	if replyID != "" {
+		sm.uiHandler.ReplySent(wid, replyID, replyToken)
+	}
 	sm.saveCache()
 	if sm.currentReceiver == wid {
 		sm.uiHandler.NewMessage(newMsg)
@@ -892,11 +962,15 @@ func (sm *SessionManager) sendText(wid, text string) {
 	sm.uiHandler.SetChats(sm.db.GetChatIds())
 }
 
-func (sm *SessionManager) sendMedia(chatID, path string, kind MessageKind) error {
+func (sm *SessionManager) sendMedia(chatID, path string, kind MessageKind, replyID string, replyToken uint64) error {
 	if sm.client == nil || !sm.client.IsConnected() {
 		return errors.New("not connected to WhatsApp")
 	}
 
+	reply, err := sm.replyContext(chatID, replyID)
+	if err != nil {
+		return fmt.Errorf("cannot send reply: %w", err)
+	}
 	data, mimeType, fileName, err := readUploadFile(path)
 	if err != nil {
 		return err
@@ -961,6 +1035,9 @@ func (sm *SessionManager) sendMedia(chatID, path string, kind MessageKind) error
 	default:
 		return errors.New("unsupported media type")
 	}
+	if err := attachReply(raw, reply); err != nil {
+		return err
+	}
 
 	sm.lastSent = time.Now()
 	resp, err := sm.client.SendMessage(context.Background(), receiver, raw)
@@ -971,6 +1048,9 @@ func (sm *SessionManager) sendMedia(chatID, path string, kind MessageKind) error
 	text := mediaDisplayText(kind, fileName, "")
 	newMsg := sm.outgoingMessageFromSendResponse(resp, chatID, raw, kind, text, mimeType, fileName)
 	sm.db.AddMessage(newMsg, false)
+	if replyID != "" {
+		sm.uiHandler.ReplySent(chatID, replyID, replyToken)
+	}
 	sm.saveCache()
 	if sm.currentReceiver == chatID {
 		sm.uiHandler.NewMessage(newMsg)
@@ -1004,13 +1084,14 @@ func (sm *SessionManager) outgoingMessageFromSendResponse(resp whatsmeow.SendRes
 		MimeType:     mimeType,
 		FileName:     fileName,
 		RawMessage:   raw,
+		Reply:        replyFromRaw(raw),
 	}
 }
 
 func notify(title, message string) error {
-	if !config.Config.General.EnableNotifications {
+	if !config.Current().General.EnableNotifications {
 		return nil
-	} else if config.Config.General.UseTerminalBell {
+	} else if config.Current().General.UseTerminalBell {
 		_, err := fmt.Printf("\a")
 		return err
 	}
@@ -1034,8 +1115,20 @@ func (eh *eventHandler) Handle(evt interface{}) {
 	case *events.HistorySync:
 		eh.handleHistorySync(v)
 	case *events.Connected:
+		if eh.sm.client != nil && eh.sm.client.IsConnected() && eh.sm.client.IsLoggedIn() {
+			eh.sm.chatLoadGeneration++
+			client := eh.sm.client
+			if client.Store != nil && client.Store.ID != nil {
+				eh.sm.cacheManager.SetAccountID(client.Store.ID.String())
+			}
+			go eh.sm.loadRecentChats(recentChatClient{client: client}, client, eh.generation, eh.sm.chatLoadGeneration)
+		}
 		eh.sm.StatusChannel <- StatusMsg{true, nil}
 	case *events.Disconnected:
+		if eh.sm.client == nil || !eh.sm.client.IsConnected() {
+			eh.sm.chatLoadGeneration++
+			eh.sm.uiHandler.PrintText("Connection interrupted; waiting for WhatsApp to reconnect.")
+		}
 		eh.sm.StatusChannel <- StatusMsg{false, nil}
 	case *events.LoggedOut:
 		eh.sm.eventGeneration++
@@ -1194,6 +1287,7 @@ func (eh *eventHandler) messageFromInfo(info types.MessageInfo, raw *waProto.Mes
 		Timestamp:    uint64(info.Timestamp.Unix()),
 		FromMe:       info.IsFromMe,
 		RawMessage:   raw,
+		Reply:        replyFromRaw(raw),
 	}
 
 	switch {
@@ -1235,6 +1329,11 @@ func (eh *eventHandler) messageFromInfo(info types.MessageInfo, raw *waProto.Mes
 		msg.FileName = doc.GetFileName()
 		msg.Text = mediaDisplayText(MessageKindDocument, doc.GetFileName(), doc.GetCaption())
 		msg.Forwarded = doc.GetContextInfo().GetIsForwarded()
+		return msg, true
+	case raw.GetStickerMessage() != nil:
+		msg.Kind = MessageKindSticker
+		msg.Text = "[sticker]"
+		msg.Forwarded = raw.GetStickerMessage().GetContextInfo().GetIsForwarded()
 		return msg, true
 	default:
 		return Message{}, false
@@ -1286,9 +1385,9 @@ func (sm *SessionManager) downloadMessage(msg Message, preview bool) (string, er
 		return "", err
 	}
 
-	baseDir := config.Config.General.DownloadPath
+	baseDir := config.Current().General.DownloadPath
 	if preview {
-		baseDir = config.Config.General.PreviewPath
+		baseDir = config.Current().General.PreviewPath
 	}
 	if err = os.MkdirAll(baseDir, 0o755); err != nil {
 		return "", err
@@ -1413,26 +1512,4 @@ func commandNameForKind(kind MessageKind) string {
 	default:
 		return "upload"
 	}
-}
-
-func mediaDisplayText(kind MessageKind, fileName, caption string) string {
-	label := "[FILE]"
-	switch kind {
-	case MessageKindImage:
-		label = "[IMAGE]"
-	case MessageKindVideo:
-		label = "[VIDEO]"
-	case MessageKindAudio:
-		label = "[AUDIO]"
-	case MessageKindDocument:
-		label = "[DOCUMENT]"
-	}
-	parts := []string{label}
-	if fileName != "" && kind == MessageKindDocument {
-		parts = append(parts, fileName)
-	}
-	if caption != "" {
-		parts = append(parts, caption)
-	}
-	return strings.Join(parts, " ")
 }

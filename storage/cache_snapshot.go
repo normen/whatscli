@@ -1,4 +1,4 @@
-package messages
+package storage
 
 import (
 	"encoding/json"
@@ -22,7 +22,7 @@ type cacheSnapshot struct {
 	Messages  []cachedMessage `json:"messages"`
 }
 
-func (md *MessageDatabase) snapshot(accountID string) ([]byte, error) {
+func (md *MessageDatabase) Snapshot(accountID string) ([]byte, error) {
 	md.messageLock.RLock()
 	defer md.messageLock.RUnlock()
 	md.chatLock.RLock()
@@ -52,7 +52,10 @@ func (md *MessageDatabase) snapshot(accountID string) ([]byte, error) {
 	return json.Marshal(snapshot)
 }
 
-func (md *MessageDatabase) restore(data []byte, accountID string) error {
+func (md *MessageDatabase) Restore(data []byte, accountID string, hydrateMessage func(*Message)) error {
+	if hydrateMessage == nil {
+		return errors.New("message hydration is required to restore the cache")
+	}
 	var snapshot cacheSnapshot
 	if err := json.Unmarshal(data, &snapshot); err != nil {
 		return fmt.Errorf("invalid cache contents: %w", err)
@@ -97,6 +100,7 @@ func (md *MessageDatabase) restore(data []byte, accountID string) error {
 				return fmt.Errorf("invalid cached message %s: %w", msg.Id, err)
 			}
 		}
+		hydrateMessage(&msg)
 		messages[msg.ChatId] = append(messages[msg.ChatId], msg)
 		byID[msg.Id] = msg
 	}

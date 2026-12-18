@@ -1,4 +1,4 @@
-package messages
+package storage
 
 import (
 	"os"
@@ -10,7 +10,7 @@ import (
 )
 
 type cacheTestUI struct {
-	UiMessageHandler
+	CacheUI
 	errors []error
 	mode   CacheMode
 }
@@ -36,7 +36,7 @@ func TestCacheRecoveryKeepsOrDeletesOnlyItsOwnBackups(t *testing.T) {
 		t.Fatal(err)
 	}
 	ui := &cacheTestUI{}
-	sm := &SessionManager{db: &MessageDatabase{}, uiHandler: ui}
+	sm := &Manager{db: &MessageDatabase{}, uiHandler: ui, path: path, hydrateMessage: noHydration}
 	sm.db.Init()
 	if _, err := sm.replaceCache(path, false, "", CacheUnencrypted, ""); err != nil {
 		t.Fatal(err)
@@ -76,13 +76,13 @@ func TestMemoryOnlyDeletesCacheAndPersistsPreference(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.messages")
 	ui := &cacheTestUI{mode: CacheUnencrypted}
-	sm := &SessionManager{db: &MessageDatabase{}, uiHandler: ui}
+	sm := &Manager{db: &MessageDatabase{}, uiHandler: ui, path: path, hydrateMessage: noHydration}
 	sm.db.Init()
 	if err := sm.openCacheAt(path, "account"); err != nil {
 		t.Fatal(err)
 	}
 	sm.db.AddMessage(Message{Id: "one", ChatId: "chat", Text: "private"}, false)
-	sm.saveCache()
+	sm.Save()
 	backup := path + ".backup-123"
 	if _, err := cache.Create(backup, false, "", cache.SystemKeys(), []byte("old")); err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestMemoryOnlyDeletesCacheAndPersistsPreference(t *testing.T) {
 	if err := sm.enableMemoryOnly(path); err != nil {
 		t.Fatal(err)
 	}
-	sm.saveCache()
+	sm.Save()
 	for _, name := range []string{path, backup} {
 		if _, err := os.Stat(name); !os.IsNotExist(err) {
 			t.Fatalf("cache still exists or could not be checked: %s: %v", name, err)
@@ -99,7 +99,7 @@ func TestMemoryOnlyDeletesCacheAndPersistsPreference(t *testing.T) {
 	if _, ok := sm.db.GetMessage("one"); !ok {
 		t.Fatal("switching modes discarded in-memory history")
 	}
-	restarted := &SessionManager{db: &MessageDatabase{}, uiHandler: ui}
+	restarted := &Manager{db: &MessageDatabase{}, uiHandler: ui, path: path, hydrateMessage: noHydration}
 	restarted.db.Init()
 	if err := restarted.openCacheAt(path, "account"); err != nil {
 		t.Fatal(err)
@@ -108,14 +108,14 @@ func TestMemoryOnlyDeletesCacheAndPersistsPreference(t *testing.T) {
 		t.Fatal("memory-only preference was not restored")
 	}
 	restarted.db.AddMessage(Message{Id: "two", ChatId: "chat", Text: "new"}, false)
-	restarted.saveCache()
+	restarted.Save()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("message cache was created in memory-only mode: %v", err)
 	}
 	if err := restarted.enablePersistentCache(path, CacheUnencrypted, ""); err != nil {
 		t.Fatal(err)
 	}
-	restored := &SessionManager{db: &MessageDatabase{}, uiHandler: ui}
+	restored := &Manager{db: &MessageDatabase{}, uiHandler: ui, path: path, hydrateMessage: noHydration}
 	restored.db.Init()
 	if err := restored.openCacheAt(path, "account"); err != nil {
 		t.Fatal(err)
@@ -127,13 +127,13 @@ func TestMemoryOnlyDeletesCacheAndPersistsPreference(t *testing.T) {
 
 func TestInitialMemoryOnlyDoesNotCreateCache(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.messages")
-	sm := &SessionManager{db: &MessageDatabase{}, uiHandler: &cacheTestUI{mode: CacheMemoryOnly}}
+	sm := &Manager{db: &MessageDatabase{}, uiHandler: &cacheTestUI{mode: CacheMemoryOnly}, path: path, hydrateMessage: noHydration}
 	sm.db.Init()
 	if err := sm.openCacheAt(path, "account"); err != nil {
 		t.Fatal(err)
 	}
 	sm.db.AddMessage(Message{Id: "one", ChatId: "chat", Text: "private"}, false)
-	sm.saveCache()
+	sm.Save()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("message cache was created: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestMemoryOnlyDeletionFailureIsReportedAndSavingDisabled(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.messages")
 	ui := &cacheTestUI{}
-	sm := &SessionManager{db: &MessageDatabase{}, uiHandler: ui}
+	sm := &Manager{db: &MessageDatabase{}, uiHandler: ui, path: path, hydrateMessage: noHydration}
 	sm.db.Init()
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)

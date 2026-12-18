@@ -4,7 +4,7 @@ package messages
 import (
 	"io"
 
-	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"github.com/normen/whatscli/storage"
 )
 
 // TODO: move these funcs/interface to channels
@@ -13,6 +13,7 @@ type UiMessageHandler interface {
 	NewScreen([]Message)
 	SetChats([]Chat)
 	ClearHistory()
+	ReplySent(chatID, replyID string, token uint64)
 	PrintError(error)
 	PrintText(string)
 	PrintFile(string)
@@ -23,28 +24,30 @@ type UiMessageHandler interface {
 	HideQRCode()
 	ChooseCacheMode(allowMemoryOnly bool) CacheMode
 	ConfirmMemoryOnly() bool
+	ConfirmResetAll() bool
+	ResetConfig() error
 	PromptCachePassphrase(confirm bool) (string, bool)
 	RecoverCache(error) CacheRecovery
 	GetWriter() io.Writer
 }
 
-type CacheMode int
+type CacheMode = storage.CacheMode
 
 const (
-	CacheCancel CacheMode = iota
-	CacheUnencrypted
-	CacheEncrypted
-	CacheEncryptedPassphrase
-	CacheMemoryOnly
+	CacheCancel              = storage.CacheCancel
+	CacheUnencrypted         = storage.CacheUnencrypted
+	CacheEncrypted           = storage.CacheEncrypted
+	CacheEncryptedPassphrase = storage.CacheEncryptedPassphrase
+	CacheMemoryOnly          = storage.CacheMemoryOnly
 )
 
-type CacheRecovery int
+type CacheRecovery = storage.CacheRecovery
 
 const (
-	CacheRecoveryCancel CacheRecovery = iota
-	CacheRecoveryRetry
-	CacheRecoveryKeep
-	CacheRecoveryDelete
+	CacheRecoveryCancel = storage.CacheRecoveryCancel
+	CacheRecoveryRetry  = storage.CacheRecoveryRetry
+	CacheRecoveryKeep   = storage.CacheRecoveryKeep
+	CacheRecoveryDelete = storage.CacheRecoveryDelete
 )
 
 // data struct for current session status
@@ -71,56 +74,34 @@ type StatusMsg struct {
 
 // message object for commands
 type Command struct {
-	Name   string
-	Params []string
+	Name       string
+	Params     []string
+	ChatID     string
+	ReplyID    string
+	ReplyToken uint64
 }
 
-type MessageKind string
+type MessageKind = storage.MessageKind
 
 const (
-	MessageKindText     MessageKind = "text"
-	MessageKindImage    MessageKind = "image"
-	MessageKindVideo    MessageKind = "video"
-	MessageKindAudio    MessageKind = "audio"
-	MessageKindDocument MessageKind = "document"
-	MessageKindUnknown  MessageKind = "unknown"
+	MessageKindText     = storage.MessageKindText
+	MessageKindImage    = storage.MessageKindImage
+	MessageKindVideo    = storage.MessageKindVideo
+	MessageKindAudio    = storage.MessageKindAudio
+	MessageKindDocument = storage.MessageKindDocument
+	MessageKindSticker  = storage.MessageKindSticker
+	MessageKindUnknown  = storage.MessageKindUnknown
 )
 
 // internal message representation to abstract from message lib
-type Message struct {
-	Id           string
-	ChatId       string // the source of the message (group id or contact id)
-	SenderId     string
-	ContactId    string
-	ContactName  string
-	ContactShort string
-	Timestamp    uint64
-	FromMe       bool
-	Forwarded    bool
-	Text         string
-	Kind         MessageKind
-	MimeType     string
-	FileName     string
-	Unread       bool
-	RawMessage   *waProto.Message
-}
+type Message = storage.Message
+type Reply = storage.Reply
 
 // internal contact representation to abstract from message lib
-type Chat struct {
-	Id      string
-	IsGroup bool
-	Name    string
-	Unread  int
-	//TODO: convert to uint64
-	LastMessage int64
-}
+type Chat = storage.Chat
+type Contact = storage.Contact
+type MessageDatabase = storage.MessageDatabase
 
-type Contact struct {
-	Id    string
-	Name  string
-	Short string
-}
-
-const GROUPSUFFIX = "@g.us"
-const CONTACTSUFFIX = "@s.whatsapp.net"
-const STATUSSUFFIX = "status@broadcast"
+const GROUPSUFFIX = storage.GROUPSUFFIX
+const CONTACTSUFFIX = storage.CONTACTSUFFIX
+const STATUSSUFFIX = storage.STATUSSUFFIX

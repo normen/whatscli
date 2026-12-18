@@ -1,4 +1,4 @@
-package messages
+package storage
 
 import (
 	"errors"
@@ -6,27 +6,51 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/normen/whatscli/cache"
-	"github.com/normen/whatscli/config"
 )
 
-func (sm *SessionManager) cachePath() string {
-	return config.GetSessionFilePath() + ".messages"
+type CacheUI interface {
+	ChooseCacheMode(bool) CacheMode
+	PromptCachePassphrase(bool) (string, bool)
+	RecoverCache(error) CacheRecovery
+	SetChats([]Chat)
+	PrintError(error)
+	PrintText(string)
 }
 
-func (sm *SessionManager) cachePassword(mode CacheMode) (string, bool) {
+type Manager struct {
+	db             *MessageDatabase
+	uiHandler      CacheUI
+	path           string
+	cacheMu        sync.Mutex
+	cache          *cache.File
+	cacheAccountID string
+	memoryOnly     bool
+	hydrateMessage func(*Message)
+}
+
+func NewManager(db *MessageDatabase, ui CacheUI, path string, hydrateMessage func(*Message)) *Manager {
+	return &Manager{db: db, uiHandler: ui, path: path, hydrateMessage: hydrateMessage}
+}
+
+func (sm *Manager) cachePath() string {
+	return sm.path
+}
+
+func (sm *Manager) Password(mode CacheMode) (string, bool) {
 	if mode == CacheEncryptedPassphrase {
 		return sm.uiHandler.PromptCachePassphrase(true)
 	}
 	return "", true
 }
 
-func (sm *SessionManager) createCache(path, accountID string, mode CacheMode, password string) (*cache.File, error) {
+func (sm *Manager) createCache(path, accountID string, mode CacheMode, password string) (*cache.File, error) {
 	if mode != CacheUnencrypted && mode != CacheEncrypted && mode != CacheEncryptedPassphrase {
 		return nil, errors.New("unknown message cache mode")
 	}
-	data, err := sm.db.snapshot(accountID)
+	data, err := sm.db.Snapshot(accountID)
 	if err != nil {
 		return nil, fmt.Errorf("cannot prepare message cache: %w", err)
 	}
@@ -49,7 +73,7 @@ func backupPrefix(path string) string {
 	return filepath.Base(path) + ".backup-"
 }
 
-func (sm *SessionManager) replaceCache(path string, removeOld bool, accountID string, mode CacheMode, password string) (*cache.File, error) {
+func (sm *Manager) replaceCache(path string, removeOld bool, accountID string, mode CacheMode, password string) (*cache.File, error) {
 	temp, err := temporaryCachePath(path, ".whatscli-cache-new-*")
 	if err != nil {
 		return nil, fmt.Errorf("cannot prepare new cache: %w", err)
@@ -93,11 +117,11 @@ func (sm *SessionManager) replaceCache(path string, removeOld bool, accountID st
 	return replacement, nil
 }
 
-func (sm *SessionManager) openCache(accountID string) error {
+func (sm *Manager) Open(accountID string) error {
 	return sm.openCacheAt(sm.cachePath(), accountID)
 }
 
-func (sm *SessionManager) openCacheAt(path, accountID string) error {
+func (sm *Manager) openCacheAt(path, accountID string) error {
 	sm.cacheMu.Lock()
 	if sm.cache != nil || sm.memoryOnly {
 		boundAccountID := sm.cacheAccountID
@@ -140,7 +164,7 @@ func (sm *SessionManager) openCacheAt(path, accountID string) error {
 			if mode == CacheCancel {
 				return errors.New("message cache setup cancelled")
 			}
-			password, ok := sm.cachePassword(mode)
+			password, ok := sm.Password(mode)
 			if !ok {
 				return errors.New("message cache setup cancelled")
 			}
@@ -167,7 +191,7 @@ func (sm *SessionManager) openCacheAt(path, accountID string) error {
 			var data []byte
 			file, data, err = cache.Open(path, password, cache.SystemKeys())
 			if err == nil {
-				err = sm.db.restore(data, accountID)
+				err = sm.db.Restore(data, accountID, sm.hydrateMessage)
 			}
 			if err == nil {
 				sm.cacheMu.Lock()
@@ -196,7 +220,7 @@ func (sm *SessionManager) openCacheAt(path, accountID string) error {
 			if mode == CacheCancel {
 				return errors.New("message cache setup cancelled")
 			}
-			password, ok := sm.cachePassword(mode)
+			password, ok := sm.Password(mode)
 			if !ok {
 				return errors.New("message cache setup cancelled")
 			}
@@ -215,13 +239,13 @@ func (sm *SessionManager) openCacheAt(path, accountID string) error {
 	}
 }
 
-func (sm *SessionManager) saveCache() {
+func (sm *Manager) Save() {
 	sm.cacheMu.Lock()
 	defer sm.cacheMu.Unlock()
 	if sm.cache == nil {
 		return
 	}
-	data, err := sm.db.snapshot(sm.cacheAccountID)
+	data, err := sm.db.Snapshot(sm.cacheAccountID)
 	if err == nil {
 		err = sm.cache.Save(data)
 	}
@@ -230,7 +254,7 @@ func (sm *SessionManager) saveCache() {
 	}
 }
 
-func (sm *SessionManager) enableMemoryOnly(path string) error {
+func (sm *Manager) enableMemoryOnly(path string) error {
 	sm.cacheMu.Lock()
 	defer sm.cacheMu.Unlock()
 
@@ -257,7 +281,7 @@ func (sm *SessionManager) enableMemoryOnly(path string) error {
 	return nil
 }
 
-func (sm *SessionManager) enablePersistentCache(path string, mode CacheMode, password string) error {
+func (sm *Manager) enablePersistentCache(path string, mode CacheMode, password string) error {
 	sm.cacheMu.Lock()
 	defer sm.cacheMu.Unlock()
 	if !sm.memoryOnly {
@@ -276,7 +300,7 @@ func (sm *SessionManager) enablePersistentCache(path string, mode CacheMode, pas
 }
 
 // deleteCacheFiles requires cacheMu to be held.
-func (sm *SessionManager) deleteCacheFiles(path string) error {
+func (sm *Manager) deleteCacheFiles(path string) error {
 	var result error
 	if sm.cache != nil {
 		file := sm.cache
@@ -299,16 +323,38 @@ func (sm *SessionManager) deleteCacheFiles(path string) error {
 	return errors.Join(result, clearCacheBackups(path))
 }
 
-func (sm *SessionManager) clearCache() error {
+func (sm *Manager) Clear() error {
 	sm.cacheMu.Lock()
 	defer sm.cacheMu.Unlock()
 	defer func() {
-		sm.db.clear()
-		sm.currentReceiver = ""
-		sm.uiHandler.ClearHistory()
+		sm.db.Clear()
 	}()
 	sm.cacheAccountID = ""
 	return sm.deleteCacheFiles(sm.cachePath())
+}
+
+func (sm *Manager) ResetPreference() error {
+	sm.cacheMu.Lock()
+	defer sm.cacheMu.Unlock()
+	if err := os.Remove(sm.cachePath() + ".disabled"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to remove message cache preference: %w", err)
+	}
+	sm.memoryOnly = false
+	return nil
+}
+
+func (sm *Manager) EnableMemoryOnly() error {
+	return sm.enableMemoryOnly(sm.path)
+}
+
+func (sm *Manager) EnablePersistentCache(mode CacheMode, password string) error {
+	return sm.enablePersistentCache(sm.path, mode, password)
+}
+
+func (sm *Manager) SetAccountID(accountID string) {
+	sm.cacheMu.Lock()
+	defer sm.cacheMu.Unlock()
+	sm.cacheAccountID = accountID
 }
 
 func clearCacheBackups(path string) error {

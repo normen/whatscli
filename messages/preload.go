@@ -75,7 +75,7 @@ func (sm *SessionManager) runPreload() {
 		if !client.IsConnected() {
 			continue
 		}
-		count := config.Config.General.BacklogMsgQuantity
+		count := config.Current().General.BacklogMsgQuantity
 		if count <= 0 {
 			sm.uiHandler.PrintError(errors.New("backlog_msg_quantity must be greater than zero to preload history"))
 			continue

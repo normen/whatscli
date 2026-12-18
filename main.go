@@ -32,6 +32,17 @@ var treeView *tview.TreeView
 var textInput *tview.InputField
 var topBar *tview.TextView
 var infoBar *tview.TextView
+var replyBar *tview.TextView
+var inputPanel *tview.Flex
+var gridLayout *tview.Grid
+
+type replyDraft struct {
+	message messages.Message
+	token   uint64
+}
+
+var replyDrafts = make(map[string]replyDraft)
+var nextReplyToken uint64
 
 var chatRoot *tview.TreeNode
 var app *tview.Application
@@ -52,20 +63,20 @@ func main() {
 
 	app = tview.NewApplication()
 
-	sideBarWidth := config.Config.Ui.ChatSidebarWidth
-	gridLayout := tview.NewGrid()
+	sideBarWidth := config.Current().Ui.ChatSidebarWidth
+	gridLayout = tview.NewGrid()
 	gridLayout.SetRows(1, 0, 1)
 	gridLayout.SetColumns(sideBarWidth, 0, sideBarWidth)
 	gridLayout.SetBorders(true)
-	gridLayout.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
-	gridLayout.SetBordersColor(tcell.ColorNames[config.Config.Colors.Borders])
+	gridLayout.SetBackgroundColor(tcell.ColorNames[config.Current().Colors.Background])
+	gridLayout.SetBordersColor(tcell.ColorNames[config.Current().Colors.Borders])
 
-	cmdPrefix := config.Config.General.CmdPrefix
+	cmdPrefix := config.Current().General.CmdPrefix
 	topBar = tview.NewTextView()
 	topBar.SetDynamicColors(true)
 	topBar.SetScrollable(false)
-	topBar.SetText("[::b] WhatsCLI " + VERSION + "  [-::d]" + config.Config.Keymap.EmojiPicker + " emojis | " + cmdPrefix + "help or " + config.Config.Keymap.CommandHelp + " for help")
-	topBar.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
+	topBar.SetText("[::b] WhatsCLI " + VERSION + "  [-::d]" + config.Current().Keymap.EmojiPicker + " emojis | " + cmdPrefix + "help or " + config.Current().Keymap.CommandHelp + " for help")
+	topBar.SetBackgroundColor(tcell.ColorNames[config.Current().Colors.Background])
 
 	infoBar = tview.NewTextView()
 	infoBar.SetDynamicColors(true)
@@ -78,20 +89,27 @@ func main() {
 		SetChangedFunc(func() {
 			app.Draw()
 		})
-	textView.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
-	textView.SetTextColor(tcell.ColorNames[config.Config.Colors.Text])
+	textView.SetBackgroundColor(tcell.ColorNames[config.Current().Colors.Background])
+	textView.SetTextColor(tcell.ColorNames[config.Current().Colors.Text])
 
 	PrintHelp()
 
 	textInput = tview.NewInputField()
-	textInput.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
-	textInput.SetFieldBackgroundColor(tcell.ColorNames[config.Config.Colors.InputBackground])
-	textInput.SetFieldTextColor(tcell.ColorNames[config.Config.Colors.InputText])
+	textInput.SetBackgroundColor(tcell.ColorNames[config.Current().Colors.Background])
+	textInput.SetFieldBackgroundColor(tcell.ColorNames[config.Current().Colors.InputBackground])
+	textInput.SetFieldTextColor(tcell.ColorNames[config.Current().Colors.InputText])
 	textInput.SetChangedFunc(func(change string) {
 		sndTxt = change
 	})
 	textInput.SetDoneFunc(EnterCommand)
 	textInput.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
+		if event.Key() == tcell.KeyEscape {
+			if _, ok := replyDrafts[currentReceiver.Id]; ok {
+				delete(replyDrafts, currentReceiver.Id)
+				updateReplyBar()
+				return nil
+			}
+		}
 		if event.Key() == tcell.KeyDown {
 			offset, _ := textView.GetScrollOffset()
 			offset += 1
@@ -124,7 +142,10 @@ func main() {
 	gridLayout.AddItem(MakeTree(), 1, 0, 1, 1, 0, 0, false)
 	messagePages = tview.NewPages().AddPage("messages", textView, true, true)
 	gridLayout.AddItem(messagePages, 1, 1, 1, 3, 0, 0, false)
-	gridLayout.AddItem(textInput, 2, 1, 1, 3, 0, 0, false)
+	replyBar = tview.NewTextView().SetDynamicColors(true)
+	replyBar.SetBackgroundColor(tcell.ColorNames[config.Current().Colors.Background])
+	inputPanel = tview.NewFlex().SetDirection(tview.FlexRow).AddItem(textInput, 1, 0, true)
+	gridLayout.AddItem(inputPanel, 2, 1, 1, 3, 0, 0, false)
 
 	app.SetRoot(gridLayout, true)
 	app.SetAfterDrawFunc(func(screen tcell.Screen) {
@@ -143,11 +164,11 @@ func main() {
 func MakeTree() *tview.TreeView {
 	rootDir := "Chats"
 	chatRoot = tview.NewTreeNode(rootDir).
-		SetColor(tcell.ColorNames[config.Config.Colors.ListHeader])
+		SetColor(tcell.ColorNames[config.Current().Colors.ListHeader])
 	treeView = tview.NewTreeView().
 		SetRoot(chatRoot).
 		SetCurrentNode(chatRoot)
-	treeView.SetBackgroundColor(tcell.ColorNames[config.Config.Colors.Background])
+	treeView.SetBackgroundColor(tcell.ColorNames[config.Current().Colors.Background])
 
 	// If a chat was selected, open it.
 	treeView.SetChangedFunc(func(node *tview.TreeNode) {
@@ -208,7 +229,7 @@ func handleSwitchPanels(ev *tcell.EventKey) *tcell.EventKey {
 
 func handleCommand(command string) func(ev *tcell.EventKey) *tcell.EventKey {
 	return func(ev *tcell.EventKey) *tcell.EventKey {
-		sessionManager.CommandChannel <- messages.Command{command, nil}
+		sessionManager.CommandChannel <- messages.Command{Name: command}
 		return nil
 	}
 }
@@ -248,7 +269,7 @@ func safeReadClipboard() (clip string, err error) {
 }
 
 func handleQuit(ev *tcell.EventKey) *tcell.EventKey {
-	sessionManager.CommandChannel <- messages.Command{"disconnect", nil}
+	sessionManager.CommandChannel <- messages.Command{Name: "disconnect"}
 	app.Stop()
 	return nil
 }
@@ -262,12 +283,84 @@ func handleMessageCommand(command string) func(ev *tcell.EventKey) *tcell.EventK
 	return func(ev *tcell.EventKey) *tcell.EventKey {
 		hls := textView.GetHighlights()
 		if len(hls) > 0 {
-			sessionManager.CommandChannel <- messages.Command{command, []string{hls[0]}}
+			sessionManager.CommandChannel <- messages.Command{Name: command, Params: []string{hls[0]}}
 			ResetMsgSelection()
 			app.SetFocus(textInput)
 		}
 		return nil
 	}
+}
+
+func handleReply(_ *tcell.EventKey) *tcell.EventKey {
+	highlights := textView.GetHighlights()
+	if len(highlights) == 0 || currentReceiver.Id == "" {
+		return nil
+	}
+	for _, msg := range curRegions {
+		if msg.Id == highlights[0] {
+			if msg.RawMessage == nil {
+				PrintError(fmt.Errorf("cannot reply: original message is unavailable"))
+				return nil
+			}
+			nextReplyToken++
+			replyDrafts[currentReceiver.Id] = replyDraft{message: msg, token: nextReplyToken}
+			updateReplyBar()
+			ResetMsgSelection()
+			app.SetFocus(textInput)
+			return nil
+		}
+	}
+	return nil
+}
+
+func handleJumpToReply(_ *tcell.EventKey) *tcell.EventKey {
+	highlights := textView.GetHighlights()
+	if len(highlights) == 0 {
+		return nil
+	}
+	for _, msg := range curRegions {
+		if msg.Id == highlights[0] && msg.Reply != nil {
+			for _, target := range curRegions {
+				if target.Id == msg.Reply.MessageID {
+					textView.Highlight(target.Id)
+					textView.ScrollToHighlight()
+					return nil
+				}
+			}
+			PrintError(fmt.Errorf("original message is not in the loaded history"))
+			break
+		}
+	}
+	return nil
+}
+
+func previewText(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	runes := []rune(text)
+	if len(runes) > 90 {
+		return string(runes[:89]) + "…"
+	}
+	return text
+}
+
+func updateReplyBar() {
+	if inputPanel == nil {
+		return
+	}
+	inputPanel.Clear()
+	if draft, ok := replyDrafts[currentReceiver.Id]; ok {
+		msg := draft.message
+		name := msg.ContactShort
+		if msg.FromMe {
+			name = "Me"
+		}
+		replyBar.SetText("[aqua]↪ Replying to " + tview.Escape(name) + ": " + tview.Escape(previewText(msg.Text)) + " (Esc to cancel)[-]")
+		inputPanel.AddItem(replyBar, 1, 0, false)
+		gridLayout.SetRows(1, 0, 2)
+	} else {
+		gridLayout.SetRows(1, 0, 1)
+	}
+	inputPanel.AddItem(textInput, 1, 0, true)
 }
 
 func handleMessagesMove(amount int) func(ev *tcell.EventKey) *tcell.EventKey {
@@ -355,40 +448,40 @@ func handleEmojiPicker(_ *tcell.EventKey) *tcell.EventKey {
 func LoadShortcuts() {
 	// global bindings for app
 	keyBindings = cbind.NewConfiguration()
-	if err := keyBindings.Set(config.Config.Keymap.FocusMessages, handleFocusMessage); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.FocusMessages, handleFocusMessage); err != nil {
 		PrintErrorMsg("focus_messages:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.FocusInput, handleFocusInput); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.FocusInput, handleFocusInput); err != nil {
 		PrintErrorMsg("focus_input:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.FocusChats, handleFocusContacts); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.FocusChats, handleFocusContacts); err != nil {
 		PrintErrorMsg("focus_contacts:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.EmojiPicker, handleEmojiPicker); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.EmojiPicker, handleEmojiPicker); err != nil {
 		PrintErrorMsg("emoji_picker:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.SwitchPanels, handleSwitchPanels); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.SwitchPanels, handleSwitchPanels); err != nil {
 		PrintErrorMsg("switch_panels:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.CommandRead, handleCommand("read")); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.CommandRead, handleCommand("read")); err != nil {
 		PrintErrorMsg("command_read:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.Copyuser, handleCopyUser); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.Copyuser, handleCopyUser); err != nil {
 		PrintErrorMsg("copyuser:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.Pasteuser, handlePasteUser); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.Pasteuser, handlePasteUser); err != nil {
 		PrintErrorMsg("pasteuser:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.CommandBacklog, handleCommand("backlog")); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.CommandBacklog, handleCommand("backlog")); err != nil {
 		PrintErrorMsg("command_backlog:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.CommandConnect, handleCommand("login")); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.CommandConnect, handleCommand("login")); err != nil {
 		PrintErrorMsg("command_connect:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.CommandQuit, handleQuit); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.CommandQuit, handleQuit); err != nil {
 		PrintErrorMsg("command_quit:", err)
 	}
-	if err := keyBindings.Set(config.Config.Keymap.CommandHelp, handleHelp); err != nil {
+	if err := keyBindings.Set(config.Current().Keymap.CommandHelp, handleHelp); err != nil {
 		PrintErrorMsg("command_help:", err)
 	}
 	decoder := &input.UnicodeKeyDecoder{}
@@ -407,28 +500,41 @@ func LoadShortcuts() {
 	})
 	// bindings for chat message text view
 	keysMessages := cbind.NewConfiguration()
-	if err := keysMessages.Set(config.Config.Keymap.MessageDownload, handleMessageCommand("download")); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.MessageDownload, handleMessageCommand("download")); err != nil {
 		PrintErrorMsg("message_download:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.MessageOpen, handleMessageCommand("open")); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.MessageOpen, handleMessageCommand("open")); err != nil {
 		PrintErrorMsg("message_open:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.Copyuser, handleCopyUser); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.Copyuser, handleCopyUser); err != nil {
 		PrintErrorMsg("copyuser:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.Pasteuser, handlePasteUser); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.Pasteuser, handlePasteUser); err != nil {
 		PrintErrorMsg("pasteuser:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.MessageShow, handleMessageCommand("show")); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.MessageShow, handleMessageCommand("show")); err != nil {
 		PrintErrorMsg("message_show:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.MessageUrl, handleMessageCommand("url")); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.MessageUrl, handleMessageCommand("url")); err != nil {
 		PrintErrorMsg("message_url:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.MessageInfo, handleMessageCommand("info")); err != nil {
+	if err := keysMessages.Set(config.Current().Keymap.MessageInfo, handleMessageCommand("info")); err != nil {
 		PrintErrorMsg("message_info:", err)
 	}
-	if err := keysMessages.Set(config.Config.Keymap.MessageRevoke, handleMessageCommand("revoke")); err != nil {
+	replyKey := config.Current().Keymap.MessageReply
+	jumpKey := config.Current().Keymap.MessageJump
+	revokeKey := config.Current().Keymap.MessageRevoke
+	if err := keysMessages.Set(replyKey, handleReply); err != nil {
+		PrintErrorMsg("message_reply:", err)
+	}
+	if shortcutsConflict(jumpKey, replyKey) {
+		PrintError(fmt.Errorf("message_jump conflicts with message_reply; choose a different key"))
+	} else if err := keysMessages.Set(jumpKey, handleJumpToReply); err != nil {
+		PrintErrorMsg("message_jump:", err)
+	}
+	if shortcutsConflict(revokeKey, replyKey) || shortcutsConflict(revokeKey, jumpKey) {
+		PrintError(fmt.Errorf("message_revoke conflicts with a reply shortcut; choose a different key (for example Delete)"))
+	} else if err := keysMessages.Set(revokeKey, handleMessageCommand("revoke")); err != nil {
 		PrintErrorMsg("message_revoke:", err)
 	}
 	keysMessages.SetKey(tcell.ModNone, tcell.KeyEscape, handleExitMessages)
@@ -449,27 +555,49 @@ func LoadShortcuts() {
 	treeView.SetInputCapture(keysChatPanel.Capture)
 }
 
+func shortcutsConflict(first, second string) bool {
+	mod1, key1, rune1, err1 := cbind.Decode(first)
+	mod2, key2, rune2, err2 := cbind.Decode(second)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if key1 == tcell.KeyTab && mod1&tcell.ModShift != 0 {
+		mod1 ^= tcell.ModShift
+		key1 = tcell.KeyBacktab
+	}
+	if key2 == tcell.KeyTab && mod2&tcell.ModShift != 0 {
+		mod2 ^= tcell.ModShift
+		key2 = tcell.KeyBacktab
+	}
+	if mod1 != mod2 || key1 != key2 {
+		return false
+	}
+	return key1 != tcell.KeyRune || rune1 == rune2
+}
+
 // prints help to chat view
 func PrintHelp() {
-	cmdPrefix := config.Config.General.CmdPrefix
+	cmdPrefix := config.Current().General.CmdPrefix
 	fmt.Fprintln(textView, "[-::u]Keys:[-::-]")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Global")
 	fmt.Fprintln(textView, "[::b] Up/Down[::-] = Scroll history/chats")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.SwitchPanels, "[::-] = Switch input/chats/messages")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusMessages, "[::-] = Focus message panel")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.FocusChats, "[::-] = Focus chats")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.EmojiPicker, "[::-] = Search and insert emoji")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.SwitchPanels, "[::-] = Switch input/chats/messages")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.FocusMessages, "[::-] = Focus message panel")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.FocusChats, "[::-] = Focus chats")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.EmojiPicker, "[::-] = Search and insert emoji")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.CommandQuit, "[::-] = Exit app")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Message panel[-::-]")
 	fmt.Fprintln(textView, "[::b] Up/Down[::-] = select message")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.MessageDownload, "[::-] = Download attachment")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.MessageOpen, "[::-] = Download & open attachment")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.MessageShow, "[::-] = Download & show image using", config.Config.General.ShowCommand)
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.MessageUrl, "[::-] = Find URL in message and open it")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.MessageRevoke, "[::-] = Revoke message")
-	fmt.Fprintln(textView, "[::b]", config.Config.Keymap.MessageInfo, "[::-] = Info about message")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageDownload, "[::-] = Download attachment")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageOpen, "[::-] = Download & open attachment")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageShow, "[::-] = Download & show image using", config.Current().General.ShowCommand)
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageUrl, "[::-] = Find URL in message and open it")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageReply, "[::-] = Reply")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageJump, "[::-] = Jump to quoted message")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageRevoke, "[::-] = Revoke message")
+	fmt.Fprintln(textView, "[::b]", config.Current().Keymap.MessageInfo, "[::-] = Info about message")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "Config file in ->", config.GetConfigFilePath())
 	fmt.Fprintln(textView, "")
@@ -478,22 +606,23 @@ func PrintHelp() {
 }
 
 func PrintCommands() {
-	cmdPrefix := config.Config.General.CmdPrefix
+	cmdPrefix := config.Current().General.CmdPrefix
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::u]Commands:[-::-]")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Global[-::-]")
-	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"connect [::-]or[::b]", config.Config.Keymap.CommandConnect, "[::-] = (Re)Connect to server")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"connect [::-]or[::b]", config.Current().Keymap.CommandConnect, "[::-] = (Re)Connect to server")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"disconnect[::-]  = Close the connection")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"logout[::-]  = Remove login data from computer")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"reset[::-]  = Remove stored session and reconnect cleanly")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"reset -a[::-] = Reset session, cache, preferences and configuration")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"cacheoff[::-] = Keep history in memory only; delete stored caches")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"cacheon[::-] = Store message history on disk")
-	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"quit [::-]or[::b]", config.Config.Keymap.CommandQuit, "[::-] = Exit app")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"quit [::-]or[::b]", config.Current().Keymap.CommandQuit, "[::-] = Exit app")
 	fmt.Fprintln(textView, "")
 	fmt.Fprintln(textView, "[-::-]Chat[-::-]")
-	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"backlog [::-]or[::b]", config.Config.Keymap.CommandBacklog, "[::-] = load next", config.Config.General.BacklogMsgQuantity, "previous messages")
-	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"read [::-]or[::b]", config.Config.Keymap.CommandRead, "[::-] = mark new messages in chat as read")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"backlog [::-]or[::b]", config.Current().Keymap.CommandBacklog, "[::-] = load next", config.Current().General.BacklogMsgQuantity, "previous messages")
+	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"read [::-]or[::b]", config.Current().Keymap.CommandRead, "[::-] = mark new messages in chat as read")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"upload[::-] /path/to/file  = Upload any file as document")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"sendimage[::-] /path/to/file  = Send image message")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"sendvideo[::-] /path/to/file  = Send video message")
@@ -508,8 +637,8 @@ func PrintCommands() {
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"admin[::-] [user-id[]  = Set admin role for user in group")
 	fmt.Fprintln(textView, "[::b] "+cmdPrefix+"removeadmin[::-] [user-id[]  = Remove admin role for user in group")
 	fmt.Fprintln(textView, "")
-	fmt.Fprintln(textView, "Use[::b]", config.Config.Keymap.Copyuser, "[::-]to copy a selected user id to clipboard")
-	fmt.Fprintln(textView, "Use[::b]", config.Config.Keymap.Pasteuser, "[::-]to paste clipboard to text input")
+	fmt.Fprintln(textView, "Use[::b]", config.Current().Keymap.Copyuser, "[::-]to copy a selected user id to clipboard")
+	fmt.Fprintln(textView, "Use[::b]", config.Current().Keymap.Pasteuser, "[::-]to paste clipboard to text input")
 	fmt.Fprintln(textView, "")
 }
 
@@ -522,7 +651,7 @@ func EnterCommand(key tcell.Key) {
 		textInput.SetText("")
 		return
 	}
-	cmdPrefix := config.Config.General.CmdPrefix
+	cmdPrefix := config.Current().General.CmdPrefix
 	if sndTxt == cmdPrefix+"help" {
 		PrintHelp()
 		textInput.SetText("")
@@ -534,7 +663,7 @@ func EnterCommand(key tcell.Key) {
 		return
 	}
 	if sndTxt == cmdPrefix+"quit" {
-		sessionManager.CommandChannel <- messages.Command{"disconnect", nil}
+		sessionManager.CommandChannel <- messages.Command{Name: "disconnect"}
 		app.Stop()
 		return
 	}
@@ -546,7 +675,14 @@ func EnterCommand(key tcell.Key) {
 			cmd = cmdParts[0]
 			params = cmdParts[1:]
 		}
-		sessionManager.CommandChannel <- messages.Command{cmd, params}
+		command := messages.Command{Name: cmd, Params: params}
+		switch cmd {
+		case "upload", "sendimage", "sendvideo", "sendaudio":
+			command.ChatID = currentReceiver.Id
+			command.ReplyID = replyDrafts[currentReceiver.Id].message.Id
+			command.ReplyToken = replyDrafts[currentReceiver.Id].token
+		}
+		sessionManager.CommandChannel <- command
 		textInput.SetText("")
 		return
 	}
@@ -557,8 +693,10 @@ func EnterCommand(key tcell.Key) {
 	}
 	// no command, send as message
 	msg := messages.Command{
-		Name:   "send",
-		Params: []string{currentReceiver.Id, sndTxt},
+		Name:       "send",
+		Params:     []string{currentReceiver.Id, sndTxt},
+		ReplyID:    replyDrafts[currentReceiver.Id].message.Id,
+		ReplyToken: replyDrafts[currentReceiver.Id].token,
 	}
 	sessionManager.CommandChannel <- msg
 	textInput.SetText("")
@@ -602,7 +740,7 @@ func PrintError(err error) {
 	if err == nil {
 		return
 	}
-	fmt.Fprintln(textView, "["+config.Config.Colors.Negative+"]", err.Error(), "[-]")
+	fmt.Fprintln(textView, "["+config.Current().Colors.Negative+"]", err.Error(), "[-]")
 }
 
 // prints an error to the TextView
@@ -610,13 +748,13 @@ func PrintErrorMsg(text string, err error) {
 	if err == nil {
 		return
 	}
-	fmt.Fprintln(textView, "["+config.Config.Colors.Negative+"]", text, err.Error(), "[-]")
+	fmt.Fprintln(textView, "["+config.Current().Colors.Negative+"]", text, err.Error(), "[-]")
 }
 
 // prints an image attachment to the TextView (by message id)
 func PrintImage(path string) {
 	var err error
-	cmdParts := strings.Split(config.Config.General.ShowCommand, " ")
+	cmdParts := strings.Split(config.Current().General.ShowCommand, " ")
 	cmdParts = append(cmdParts, path)
 	var cmd *exec.Cmd
 	size := len(cmdParts)
@@ -640,23 +778,23 @@ func PrintImage(path string) {
 func UpdateStatusBar(statusInfo messages.SessionStatus) {
 	out := " "
 	if statusInfo.Connected {
-		out += "[" + config.Config.Colors.Positive + "]online[-]"
+		out += "[" + config.Current().Colors.Positive + "]online[-]"
 	} else {
-		out += "[" + config.Config.Colors.Negative + "]offline[-]"
+		out += "[" + config.Current().Colors.Negative + "]offline[-]"
 	}
 	out += " "
 	out += "[::d] ("
 	out += fmt.Sprint(statusInfo.BatteryCharge)
 	out += "%"
 	if statusInfo.BatteryLoading {
-		out += " [" + config.Config.Colors.Positive + "]L[-]"
+		out += " [" + config.Current().Colors.Positive + "]L[-]"
 	} else {
-		out += " [" + config.Config.Colors.Negative + "]l[-]"
+		out += " [" + config.Current().Colors.Negative + "]l[-]"
 	}
 	if statusInfo.BatteryPowersave {
-		out += " [" + config.Config.Colors.Negative + "]S[-]"
+		out += " [" + config.Current().Colors.Negative + "]S[-]"
 	} else {
-		out += " [" + config.Config.Colors.Positive + "]s[-]"
+		out += " [" + config.Current().Colors.Positive + "]s[-]"
 	}
 	out += ")[::-] "
 	out += statusInfo.LastSeen
@@ -668,9 +806,10 @@ func UpdateStatusBar(statusInfo messages.SessionStatus) {
 func SetDisplayedChat(wid messages.Chat) {
 	//TODO: how to get chat to set
 	currentReceiver = wid
+	updateReplyBar()
 	textView.Clear()
 	textView.SetTitle(wid.Name)
-	sessionManager.CommandChannel <- messages.Command{"select", []string{currentReceiver.Id}}
+	sessionManager.CommandChannel <- messages.Command{Name: "select", Params: []string{currentReceiver.Id}}
 }
 
 // get a string representation of all messages for chat
@@ -686,18 +825,34 @@ func getMessagesString(msgs []messages.Message) string {
 // create a formatted string with regions based on message ID from a text message
 // TODO: optimize, use Sprintf etc
 func getTextMessageString(msg *messages.Message) string {
-	colorMe := config.Config.Colors.ChatMe
-	colorContact := config.Config.Colors.ChatContact
+	colorMe := config.Current().Colors.ChatMe
+	colorContact := config.Current().Colors.ChatContact
 	out := ""
 	text := tview.Escape(msg.Text)
 	if msg.Forwarded {
-		text = "[" + config.Config.Colors.ForwardedText + "]" + text + "[-]"
+		text = "[" + config.Current().Colors.ForwardedText + "]" + text + "[-]"
 	}
 	tim := time.Unix(int64(msg.Timestamp), 0)
 	time := tim.Format("02-01-06 15:04:05")
 	out += "[\""
 	out += msg.Id
 	out += "\"]"
+	if msg.Reply != nil {
+		name := strings.SplitN(msg.Reply.SenderID, "@", 2)[0]
+		for _, original := range curRegions {
+			if original.Id == msg.Reply.MessageID {
+				name = original.ContactShort
+				if original.FromMe {
+					name = "Me"
+				}
+				break
+			}
+		}
+		if name == "" {
+			name = "Unknown"
+		}
+		out += "[aqua]│ " + tview.Escape(name) + ": " + tview.Escape(previewText(msg.Reply.Preview)) + "[-]\n"
+	}
 	if msg.FromMe { //msg from me
 		out += "[-::d](" + time + ") [" + colorMe + "::b]Me: [-::-]" + text
 	} else { // message from others
@@ -714,9 +869,26 @@ func (u UiHandler) ClearHistory() {
 	app.QueueUpdateDraw(func() {
 		currentReceiver = messages.Chat{}
 		curRegions = nil
+		clear(replyDrafts)
+		updateReplyBar()
 		chatRoot.ClearChildren()
 		textView.Clear()
 		PrintHelp()
+	})
+}
+
+func (u UiHandler) ReplySent(chatID, replyID string, token uint64) {
+	generation := historyGeneration.Load()
+	go app.QueueUpdateDraw(func() {
+		if generation != historyGeneration.Load() {
+			return
+		}
+		if draft, ok := replyDrafts[chatID]; ok && draft.message.Id == replyID && draft.token == token {
+			delete(replyDrafts, chatID)
+			if currentReceiver.Id == chatID {
+				updateReplyBar()
+			}
+		}
 	})
 }
 
@@ -762,6 +934,40 @@ func (u UiHandler) ChooseCacheMode(allowMemoryOnly bool) messages.CacheMode {
 
 func (u UiHandler) ConfirmMemoryOnly() bool {
 	return cacheModal("Keep messages only while the app is running? This deletes the existing message cache and all cache backups.", "Delete caches", "Cancel") == 0
+}
+
+func (u UiHandler) ConfirmResetAll() bool {
+	return cacheModal("Reset the session, configuration, message cache and backups? Downloaded files are not deleted.", "Cancel", "Reset all") == 1
+}
+
+func (u UiHandler) ResetConfig() error {
+	var err error
+	app.QueueUpdateDraw(func() {
+		if err = config.Reset(); err != nil {
+			return
+		}
+		settings := config.Current()
+		background := tcell.ColorNames[settings.Colors.Background]
+		gridLayout.SetColumns(settings.Ui.ChatSidebarWidth, 0, settings.Ui.ChatSidebarWidth)
+		gridLayout.SetBackgroundColor(background)
+		gridLayout.SetBordersColor(tcell.ColorNames[settings.Colors.Borders])
+		topBar.SetBackgroundColor(background)
+		topBar.SetText("[::b] WhatsCLI " + VERSION + "  [-::d]" + settings.Keymap.EmojiPicker + " emojis | " + settings.General.CmdPrefix + "help or " + settings.Keymap.CommandHelp + " for help")
+		infoBar.SetBackgroundColor(background)
+		UpdateStatusBar(messages.SessionStatus{})
+		textView.SetBackgroundColor(background)
+		textView.SetTextColor(tcell.ColorNames[settings.Colors.Text])
+		treeView.SetBackgroundColor(background)
+		chatRoot.SetColor(tcell.ColorNames[settings.Colors.ListHeader])
+		textInput.SetBackgroundColor(background)
+		textInput.SetFieldBackgroundColor(tcell.ColorNames[settings.Colors.InputBackground])
+		textInput.SetFieldTextColor(tcell.ColorNames[settings.Colors.InputText])
+		replyBar.SetBackgroundColor(background)
+		LoadShortcuts()
+		textView.Clear()
+		PrintHelp()
+	})
+	return err
 }
 
 func (u UiHandler) PromptCachePassphrase(confirm bool) (string, bool) {
@@ -837,14 +1043,14 @@ func (u UiHandler) NewScreen(msgs []messages.Message) {
 			return
 		}
 		textView.Clear()
+		curRegions = msgs
 		screen := getMessagesString(msgs)
 		textView.SetText(screen)
-		curRegions = msgs
 		if screen == "" {
 			if currentReceiver.Id == "" {
 				PrintHelp()
 			} else {
-				PrintText("[::d] ~~~ no messages, press " + config.Config.Keymap.CommandBacklog + " to load backlog if available ~~~[::-]")
+				PrintText("[::d] ~~~ no messages, press " + config.Current().Keymap.CommandBacklog + " to load backlog if available ~~~[::-]")
 			}
 		}
 	})
@@ -865,7 +1071,7 @@ func (u UiHandler) SetChats(ids []messages.Chat) {
 				name = strings.TrimSuffix(strings.TrimSuffix(element.Id, messages.GROUPSUFFIX), messages.CONTACTSUFFIX)
 			}
 			if element.Unread > 0 {
-				name += " ([" + config.Config.Colors.UnreadCount + "]" + fmt.Sprint(element.Unread) + "[-])"
+				name += " ([" + config.Current().Colors.UnreadCount + "]" + fmt.Sprint(element.Unread) + "[-])"
 				//tim := time.Unix(element.LastMessage, 0)
 				//sin := time.Since(tim)
 				//since := fmt.Sprintf("%s", sin)
@@ -876,9 +1082,9 @@ func (u UiHandler) SetChats(ids []messages.Chat) {
 				SetReference(element).
 				SetSelectable(true)
 			if element.IsGroup {
-				node.SetColor(tcell.ColorNames[config.Config.Colors.ListGroup])
+				node.SetColor(tcell.ColorNames[config.Current().Colors.ListGroup])
 			} else {
-				node.SetColor(tcell.ColorNames[config.Config.Colors.ListContact])
+				node.SetColor(tcell.ColorNames[config.Current().Colors.ListContact])
 			}
 			// store new currentReceiver, else the selection on the left goes off
 			if element.Id == oldId {

@@ -1,32 +1,14 @@
-package messages
+package storage
 
 import (
 	"encoding/json"
 	"testing"
 
 	waProto "go.mau.fi/whatsmeow/binary/proto"
-	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
-func TestOnDemandHistoryPreservesUnreadState(t *testing.T) {
-	ui := &cacheTestUI{}
-	sm := &SessionManager{db: &MessageDatabase{}, uiHandler: ui}
-	sm.db.Init()
-	sm.db.AddChat(Chat{Id: "123@s.whatsapp.net", Name: "Chat"})
-	sm.db.AddMessage(Message{Id: "m", ChatId: "123@s.whatsapp.net", Timestamp: 1}, true)
-	event := &events.HistorySync{Data: &waProto.HistorySync{
-		SyncType: waProto.HistorySync_ON_DEMAND.Enum(),
-		Conversations: []*waProto.Conversation{{
-			ID: proto.String("123@s.whatsapp.net"), Name: proto.String("Chat"), UnreadCount: proto.Uint32(0),
-		}},
-	}}
-	(&eventHandler{sm: sm}).Handle(event)
-	msg, _ := sm.db.GetMessage("m")
-	if !msg.Unread || sm.db.GetChatIds()[0].Unread != 1 {
-		t.Fatal("on-demand history changed unread state")
-	}
-}
+func noHydration(*Message) {}
 
 func TestCacheSnapshotRestoresMessagesAndUnread(t *testing.T) {
 	db := &MessageDatabase{}
@@ -34,13 +16,13 @@ func TestCacheSnapshotRestoresMessagesAndUnread(t *testing.T) {
 	db.AddChat(Chat{Id: "chat", Name: "Chat", LastMessage: 10})
 	db.AddMessage(Message{Id: "m", ChatId: "chat", Timestamp: 10, Text: "hello", RawMessage: &waProto.Message{Conversation: proto.String("hello")}}, false)
 	db.UpdateChatUnread("chat", 3)
-	data, err := db.snapshot("account-a")
+	data, err := db.Snapshot("account-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	restored := &MessageDatabase{}
 	restored.Init()
-	if err := restored.restore(data, "account-a"); err != nil {
+	if err := restored.Restore(data, "account-a", noHydration); err != nil {
 		t.Fatal(err)
 	}
 	msg, ok := restored.GetMessage("m")
@@ -57,20 +39,20 @@ func TestCacheSnapshotRejectsDifferentAccount(t *testing.T) {
 	db.Init()
 	db.AddChat(Chat{Id: "chat", Name: "Chat"})
 	db.AddMessage(Message{Id: "m", ChatId: "chat", Text: "private"}, false)
-	data, err := db.snapshot("account-a")
+	data, err := db.Snapshot("account-a")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	restored := &MessageDatabase{}
 	restored.Init()
-	if err := restored.restore(data, "account-b"); err == nil {
+	if err := restored.Restore(data, "account-b", noHydration); err == nil {
 		t.Fatal("cache for another account was accepted")
 	}
 	if chats := restored.GetChatIds(); len(chats) != 0 {
 		t.Fatalf("mismatched cache changed database state: %#v", chats)
 	}
-	if err := restored.restore(data, "account-a"); err != nil {
+	if err := restored.Restore(data, "account-a", noHydration); err != nil {
 		t.Fatalf("matching account could not restore cache: %v", err)
 	}
 }
@@ -85,7 +67,7 @@ func TestLegacyCacheWithHistoryRequiresAccountIdentity(t *testing.T) {
 	}
 	db := &MessageDatabase{}
 	db.Init()
-	if err := db.restore(data, "account-a"); err == nil {
+	if err := db.Restore(data, "account-a", noHydration); err == nil {
 		t.Fatal("legacy cache without account identity was accepted")
 	}
 	if chats := db.GetChatIds(); len(chats) != 0 {

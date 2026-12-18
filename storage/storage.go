@@ -1,4 +1,4 @@
-package messages
+package storage
 
 import (
 	"fmt"
@@ -28,7 +28,7 @@ func (md *MessageDatabase) Init() {
 	md.contacts = make(map[string]Contact)
 }
 
-func (md *MessageDatabase) clear() {
+func (md *MessageDatabase) Clear() {
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
 	md.chatLock.Lock()
@@ -59,6 +59,9 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		}
 		if existing.MimeType == "" && msg.MimeType != "" {
 			existing.MimeType = msg.MimeType
+		}
+		if existing.Reply == nil && msg.Reply != nil {
+			existing.Reply = msg.Reply
 		}
 		newlyUnread := markUnread && !existing.Unread
 		existing.Unread = existing.Unread || markUnread
@@ -237,6 +240,7 @@ func (md *MessageDatabase) MarkMessageRevoked(messageID string) bool {
 	msg.Text = "[message revoked]"
 	msg.RawMessage = nil
 	msg.Kind = MessageKindUnknown
+	msg.Reply = nil
 	md.messagesById[messageID] = msg
 	md.replaceMessageLocked(msg)
 	return true
