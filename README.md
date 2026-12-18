@@ -64,11 +64,33 @@ Most information, all commands and key bindings are availabe through the in-app 
 
 When starting up, whatscli will immediately try to connect to the WhatsApp server to log in. Keep your phone ready to scan the appearing QR code in WhatsApp on your Phone. If you don't manage to scan the code quick enough just restart the application. If you can not see the whole QR code, reduce the font size of your terminal or increase the window size.
 
+The QR code appears in the outlined messages pane and resizes automatically. If it does not fit, enlarge the window or reduce the terminal font size.
+
 After scanning the QR code the chats should be populated. After you have done this once, whatscli will be able to log into WhatsApp automatically on start. To log out of WhapsApp completely type `/logout`.
+
+### Chat history and cache
+
+Chats are sorted by their most recent sent or received message. The app restores cached history on startup and requests missing history in the background for the 10 most recent chats. It aims for the configured `backlog_msg_quantity` messages per chat (default 10); it does not mark those chats as read. WhatsApp controls the history available to linked devices, and older messages can only be requested once an initial message is available as an anchor.
+
+On first startup, choose memory-only history, an unencrypted cache, or an encrypted cache protected by an OS credential-store key. Memory-only history is lost when the app exits. Encrypted caches can also use a passphrase, which is required on every startup. If the credential store is unavailable, encryption fails rather than falling back to unencrypted storage.
+
+The WhatsApp session database serializes this app's database operations and waits briefly for external SQLite locks. Avoid running multiple WhatsCLI instances using the same session database.
+
+Use `/cacheoff` to switch to memory-only mode and delete the existing message cache and its backups, or `/cacheon` to store the current history again. The choice persists across restarts. Memory-only mode does not delete the separate WhatsApp session database or downloaded attachments.
+
+If a cache cannot be unlocked, you can retry or create a fresh cache and choose whether to keep or delete previous caches. Kept backups and their keys remain on the device until deleted. `/logout` and `/reset` delete the active message cache and its backups; deletion errors are reported.
+
+Use `/reset -a` to reset the session, message cache and backups, cache preference, and configuration after confirmation. Default settings take effect immediately; downloaded attachments are not deleted. Plain `/reset` keeps the configuration and cache preference.
+
+Cached history is bound to the WhatsApp account ID in the session database. A cache for another account, or an older cache with history but no account identity, is not restored; choose to create a fresh cache and keep the old cache as a backup if you want to preserve it. If the session database is missing while cached chats remain, restore it or use `/reset` before linking another account.
+
+Encryption applies to the message cache only. The separate WhatsApp session database, downloaded attachments, and other local files are not encrypted by this option. Deleting a cache does not guarantee secure erasure from the disk.
 
 ### Messaging / Commands
 
-Select a chat on the left and start typing in the input field at the bottom to send messages. Switch between the chat list and the input fiel with `<Tab>`.
+Select a chat on the left and start typing in the input field at the bottom to send messages. Use `Tab` to cycle through the input, chat list and messages pane.
+
+Press `Ctrl+E` to open the emoji picker, type to search, then press `Enter` to insert an emoji or `Esc` to cancel. Use `Ctrl+G` to focus the chats panel. These shortcuts can be changed in the configuration.
 
 For issuing commands the same input field is used. By default commands are prefixed with `/`. You can for example use the `/sendimage /path/to/file.jpg` command to send images, see `/help` for more commands.
 
@@ -77,6 +99,10 @@ When paths are given for commands you don't need to surround the path in quotes,
 ### Messages
 
 When pressing `Ctrl-w` (default mapping) you enter "message selection mode" which allows selecting a single message and performing operations on them. For example pressing `o` while a message is selected allows opening any attachments through an external application.
+
+Select a message and press `r` (default) to reply. A preview appears above the input; type a message or use an attachment command to send the reply. Press `Esc` in the input to cancel the reply without clearing your text. Pending replies are kept separately when switching chats.
+
+Replies show a compact quote above the message. Select a reply and press `p` (default) to jump to the original if it is loaded; otherwise the embedded quote is shown when available. Press `Delete` (default) on a selected message to revoke it. Configure these keys as `message_reply`, `message_jump` and `message_revoke` under `[keymap]`; choose distinct keys that do not conflict with other shortcuts. If an older configuration uses `r` for `message_revoke`, change it to `Delete` or another unused key.
 
 #### Image display
 
@@ -110,9 +136,9 @@ The `main.go` contains most UI elements which are based around a tview app runni
 
 The `messages/session_manager.go` runs a separate go routine to receive messages from the `go-whatsmeow` library which in turn runs the websocket connection to the WhatsApp server. The session manager receives the messages from `go-whatsmeow` and the commands from the UI via channels that it drains on its main routine. It then updates the UI accordingly using the `UiMessageHandler` interface. This ensures "thread safe" management of the connection and data while both UI and network connection run separately.
 
-Session manager is designed "object like", the MessageDatabase in `messages/storage.go` is similar and somewhat linked to the session manager. In theory the session manager could be run multiple times (multiple accounts) or a different implementation of a session manager could connect to a different service like e.g. Telegram.
+The `storage` package manages the in-memory message database, persistent cache lifecycle, and WhatsApp session database. The `cache` package implements encrypted and unencrypted cache files, and `model` contains types shared by messages and storage.
 
-In `messages/messages.go` most interfaces and data structures for communication are kept.
+In `messages/messages.go` the interfaces and aliases used for communication are kept. Reply handling remains in `messages/reply.go`.
 
 The `config/settings.go` keeps a singleton `Config` struct with the config that is loaded via the gopkg.in/ini.v1 library when the app starts. This makes it easy to quickly add new configuration items with default values that can be used across the app.
 

@@ -1,4 +1,4 @@
-package messages
+package storage
 
 import (
 	"fmt"
@@ -28,6 +28,16 @@ func (md *MessageDatabase) Init() {
 	md.contacts = make(map[string]Contact)
 }
 
+func (md *MessageDatabase) Clear() {
+	md.messageLock.Lock()
+	defer md.messageLock.Unlock()
+	md.chatLock.Lock()
+	defer md.chatLock.Unlock()
+	md.contactLock.Lock()
+	defer md.contactLock.Unlock()
+	md.Init()
+}
+
 // AddMessage stores a message and updates related chat state.
 func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 	md.messageLock.Lock()
@@ -50,10 +60,14 @@ func (md *MessageDatabase) AddMessage(msg Message, markUnread bool) bool {
 		if existing.MimeType == "" && msg.MimeType != "" {
 			existing.MimeType = msg.MimeType
 		}
+		if existing.Reply == nil && msg.Reply != nil {
+			existing.Reply = msg.Reply
+		}
+		newlyUnread := markUnread && !existing.Unread
 		existing.Unread = existing.Unread || markUnread
 		md.messagesById[msg.Id] = existing
 		md.replaceMessageLocked(existing)
-		md.updateChatFromMessageLocked(existing, markUnread)
+		md.updateChatFromMessageLocked(existing, newlyUnread)
 		return false
 	}
 
@@ -136,6 +150,9 @@ func (md *MessageDatabase) UpdateChatUnread(chatID string, unread int) {
 	md.messageLock.Lock()
 	defer md.messageLock.Unlock()
 
+	if unread < 0 {
+		unread = 0
+	}
 	ids := md.lastIncomingMessageIDsLocked(chatID, unread)
 	unreadSet := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -156,7 +173,7 @@ func (md *MessageDatabase) UpdateChatUnread(chatID string, unread int) {
 
 	md.chatLock.Lock()
 	if chat, ok := md.chats[chatID]; ok {
-		chat.Unread = len(ids)
+		chat.Unread = unread
 		md.chats[chatID] = chat
 	}
 	md.chatLock.Unlock()
@@ -166,7 +183,13 @@ func (md *MessageDatabase) lastIncomingMessageIDsLocked(chatID string, limit int
 	if limit <= 0 {
 		return nil
 	}
-	msgs := md.messages[chatID]
+	msgs := append([]Message(nil), md.messages[chatID]...)
+	sort.Slice(msgs, func(i, j int) bool {
+		if msgs[i].Timestamp == msgs[j].Timestamp {
+			return msgs[i].Id < msgs[j].Id
+		}
+		return msgs[i].Timestamp < msgs[j].Timestamp
+	})
 	ids := make([]string, 0, limit)
 	for idx := len(msgs) - 1; idx >= 0 && len(ids) < limit; idx-- {
 		if !msgs[idx].FromMe {
@@ -217,6 +240,7 @@ func (md *MessageDatabase) MarkMessageRevoked(messageID string) bool {
 	msg.Text = "[message revoked]"
 	msg.RawMessage = nil
 	msg.Kind = MessageKindUnknown
+	msg.Reply = nil
 	md.messagesById[messageID] = msg
 	md.replaceMessageLocked(msg)
 	return true
